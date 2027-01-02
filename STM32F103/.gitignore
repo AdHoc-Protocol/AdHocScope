@@ -1,0 +1,15 @@
+# made by the generator from protocol/AdHocBluePill.cs
+/protocol/AdHocBluePill/
+/protocol/AdHocBluePill.deployed.txt
+/protocol/AdHocBluePill_*/
+/sdk/c/protocol/
+/sdk/csharp/protocol/
+# build output and local files
+node_modules/
+/firmware/build/
+/client-web/dist/
+/ai/dist/
+/ai/data/
+# secrets
+AdHocAgent.toml
+*.keys

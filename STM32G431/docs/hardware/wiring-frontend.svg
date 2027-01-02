@@ -1,0 +1,150 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 900" width="1240" height="900" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+<title>STM32G431: the board and the analog front end</title>
+<rect x="0.75" y="0.75" width="1238.5" height="898.5" rx="14" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
+<text x="28" y="38" font-size="21" fill="#1f2328" text-anchor="start" font-weight="700">STM32G431: the board and the analog front end</text>
+<text x="28" y="61" font-size="13" fill="#59636e" text-anchor="start">Board component side, USB up. Wires that are not drawn stay free.</text>
+<rect x="28" y="77" width="14" height="14" rx="4" fill="#c2410c" stroke="none" stroke-width="1.5"/>
+<text x="48" y="89" font-size="12.5" fill="#1f2328" text-anchor="start">signal to the converter</text>
+<rect x="213.79999999999998" y="77" width="14" height="14" rx="4" fill="#15803d" stroke="none" stroke-width="1.5"/>
+<text x="233.79999999999998" y="89" font-size="12.5" fill="#1f2328" text-anchor="start">square wave for the adjustment</text>
+<rect x="445.79999999999995" y="77" width="14" height="14" rx="4" fill="#b91c1c" stroke="none" stroke-width="1.5"/>
+<text x="465.79999999999995" y="89" font-size="12.5" fill="#1f2328" text-anchor="start">power</text>
+<rect x="512.8" y="77" width="14" height="14" rx="4" fill="#111827" stroke="none" stroke-width="1.5"/>
+<text x="532.8" y="89" font-size="12.5" fill="#1f2328" text-anchor="start">ground</text>
+<rect x="250" y="138" width="250" height="642" rx="12" fill="#eef4f3" stroke="#0f766e" stroke-width="2.5"/>
+<rect x="337" y="112" width="76" height="44" rx="4" fill="#d5dbe1" stroke="#6b7280" stroke-width="1.5"/>
+<text x="375" y="139" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="700">USB</text>
+<g transform="rotate(45 375 430)"><rect x="337" y="392" width="76" height="76" rx="5" fill="#30363d" stroke="none" stroke-width="1.5"/>
+</g><text x="375" y="428" font-size="11" fill="#fff" text-anchor="middle">STM32</text>
+<text x="375" y="443" font-size="11" fill="#fff" text-anchor="middle">G431CB</text>
+<text x="375" y="550" font-size="13" fill="#0f766e" text-anchor="middle" font-weight="700">DevEBox STM32G431C</text>
+<rect x="254" y="159" width="42" height="22" rx="4" fill="#b91c1c" stroke="#b91c1c" stroke-width="1.5"/>
+<text x="275" y="174.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">5V</text>
+<rect x="254" y="189" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="275" y="204.5" font-size="12" fill="#59636e" text-anchor="middle">3V3</text>
+<rect x="254" y="219" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="275" y="234.5" font-size="12" fill="#59636e" text-anchor="middle">GND</text>
+<rect x="254" y="249" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="275" y="264.5" font-size="12" fill="#59636e" text-anchor="middle">B12</text>
+<rect x="254" y="279" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="275" y="294.5" font-size="12" fill="#59636e" text-anchor="middle">B13</text>
+<rect x="254" y="309" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="275" y="324.5" font-size="12" fill="#59636e" text-anchor="middle">B14</text>
+<rect x="254" y="339" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="275" y="354.5" font-size="12" fill="#59636e" text-anchor="middle">B15</text>
+<rect x="254" y="369" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="275" y="384.5" font-size="12" fill="#59636e" text-anchor="middle">A8</text>
+<rect x="254" y="399" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="275" y="414.5" font-size="12" fill="#59636e" text-anchor="middle">A9</text>
+<rect x="254" y="429" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="275" y="444.5" font-size="12" fill="#59636e" text-anchor="middle">A10</text>
+<rect x="254" y="459" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="275" y="474.5" font-size="12" fill="#59636e" text-anchor="middle">A11</text>
+<rect x="254" y="489" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="275" y="504.5" font-size="12" fill="#59636e" text-anchor="middle">A12</text>
+<rect x="254" y="519" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="275" y="534.5" font-size="12" fill="#59636e" text-anchor="middle">A15</text>
+<rect x="254" y="549" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="275" y="564.5" font-size="12" fill="#59636e" text-anchor="middle">B3</text>
+<rect x="254" y="579" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="275" y="594.5" font-size="12" fill="#59636e" text-anchor="middle">B4</text>
+<rect x="254" y="609" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="275" y="624.5" font-size="12" fill="#59636e" text-anchor="middle">B5</text>
+<rect x="254" y="639" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="275" y="654.5" font-size="12" fill="#59636e" text-anchor="middle">B6</text>
+<rect x="254" y="669" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="275" y="684.5" font-size="12" fill="#59636e" text-anchor="middle">B7</text>
+<rect x="254" y="699" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="275" y="714.5" font-size="12" fill="#59636e" text-anchor="middle">B8</text>
+<rect x="254" y="729" width="42" height="22" rx="4" fill="#15803d" stroke="#15803d" stroke-width="1.5"/>
+<text x="275" y="744.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">B9</text>
+<rect x="454" y="159" width="42" height="22" rx="4" fill="#b91c1c" stroke="#b91c1c" stroke-width="1.5"/>
+<text x="475" y="174.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">3V3</text>
+<rect x="454" y="189" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="475" y="204.5" font-size="12" fill="#59636e" text-anchor="middle">VDDA</text>
+<rect x="454" y="219" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="475" y="234.5" font-size="12" fill="#59636e" text-anchor="middle">VR+</text>
+<rect x="454" y="249" width="42" height="22" rx="4" fill="#111827" stroke="#111827" stroke-width="1.5"/>
+<text x="475" y="264.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">GND</text>
+<rect x="454" y="279" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="475" y="294.5" font-size="12" fill="#59636e" text-anchor="middle">B11</text>
+<rect x="454" y="309" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="475" y="324.5" font-size="12" fill="#59636e" text-anchor="middle">B10</text>
+<rect x="454" y="339" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="475" y="354.5" font-size="12" fill="#59636e" text-anchor="middle">B2</text>
+<rect x="454" y="369" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="475" y="384.5" font-size="12" fill="#59636e" text-anchor="middle">B1</text>
+<rect x="454" y="399" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="475" y="414.5" font-size="12" fill="#59636e" text-anchor="middle">B0</text>
+<rect x="454" y="429" width="42" height="22" rx="4" fill="#c2410c" stroke="#c2410c" stroke-width="1.5"/>
+<text x="475" y="444.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">A7</text>
+<rect x="454" y="459" width="42" height="22" rx="4" fill="#c2410c" stroke="#c2410c" stroke-width="1.5"/>
+<text x="475" y="474.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">A6</text>
+<rect x="454" y="489" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="475" y="504.5" font-size="12" fill="#59636e" text-anchor="middle">A5</text>
+<rect x="454" y="519" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="475" y="534.5" font-size="12" fill="#59636e" text-anchor="middle">A4</text>
+<rect x="454" y="549" width="42" height="22" rx="4" fill="#c2410c" stroke="#c2410c" stroke-width="1.5"/>
+<text x="475" y="564.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">A3</text>
+<rect x="454" y="579" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="475" y="594.5" font-size="12" fill="#59636e" text-anchor="middle">A2</text>
+<rect x="454" y="609" width="42" height="22" rx="4" fill="#c2410c" stroke="#c2410c" stroke-width="1.5"/>
+<text x="475" y="624.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">A1</text>
+<rect x="454" y="639" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="475" y="654.5" font-size="12" fill="#59636e" text-anchor="middle">A0</text>
+<rect x="454" y="669" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="475" y="684.5" font-size="12" fill="#59636e" text-anchor="middle">C15</text>
+<rect x="454" y="699" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="475" y="714.5" font-size="12" fill="#59636e" text-anchor="middle">C14</text>
+<rect x="454" y="729" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="475" y="744.5" font-size="12" fill="#59636e" text-anchor="middle">C13</text>
+<rect x="820" y="128" width="190" height="560" rx="12" fill="#faf5ff" stroke="#7e22ce" stroke-width="2.5"/>
+<text x="915" y="116" font-size="14" fill="#7e22ce" text-anchor="middle" font-weight="700">front end (SCHEMATIC.md)</text>
+<polyline points="254,170 220,170 220,98 780,98 780,146 820,146" fill="none" stroke="#b91c1c" stroke-width="2.4" stroke-linejoin="round"/>
+<circle cx="820" cy="146" r="4.5" fill="#b91c1c"/>
+<text x="832" y="150.5" font-size="12.5" fill="#1f2328" text-anchor="start">5 V in</text>
+<text x="520" y="116" font-size="12" fill="#b91c1c" text-anchor="start">5 V: left header, first pin</text>
+<polyline points="496,170 820,170" fill="none" stroke="#b91c1c" stroke-width="2.4" stroke-linejoin="round"/>
+<circle cx="820" cy="170" r="4.5" fill="#b91c1c"/>
+<text x="832" y="174.5" font-size="12.5" fill="#1f2328" text-anchor="start">+3V3</text>
+<text x="520" y="164" font-size="12" fill="#b91c1c" text-anchor="start">3V3</text>
+<polyline points="496,260 820,260" fill="none" stroke="#111827" stroke-width="2.4" stroke-linejoin="round"/>
+<circle cx="820" cy="260" r="4.5" fill="#111827"/>
+<text x="832" y="264.5" font-size="12.5" fill="#1f2328" text-anchor="start">GND</text>
+<text x="520" y="254" font-size="12" fill="#111827" text-anchor="start">GND (use a short, thick wire)</text>
+<polyline points="496,440 820,440" fill="none" stroke="#c2410c" stroke-width="2.4" stroke-linejoin="round"/>
+<circle cx="820" cy="440" r="4.5" fill="#c2410c"/>
+<text x="832" y="444.5" font-size="12.5" fill="#1f2328" text-anchor="start">CH2 ×1 out</text>
+<text x="520" y="434" font-size="12" fill="#c2410c" text-anchor="start">CH2, ±14 V  →  A7</text>
+<polyline points="496,470 820,470" fill="none" stroke="#c2410c" stroke-width="2.4" stroke-linejoin="round"/>
+<circle cx="820" cy="470" r="4.5" fill="#c2410c"/>
+<text x="832" y="474.5" font-size="12.5" fill="#1f2328" text-anchor="start">CH2 ×5 out</text>
+<text x="520" y="464" font-size="12" fill="#c2410c" text-anchor="start">CH2, ±3 V  →  A6</text>
+<polyline points="496,560 820,560" fill="none" stroke="#c2410c" stroke-width="2.4" stroke-linejoin="round"/>
+<circle cx="820" cy="560" r="4.5" fill="#c2410c"/>
+<text x="832" y="564.5" font-size="12.5" fill="#1f2328" text-anchor="start">CH1 ×5 out</text>
+<text x="520" y="554" font-size="12" fill="#c2410c" text-anchor="start">CH1, ±3 V  →  A3</text>
+<polyline points="496,620 820,620" fill="none" stroke="#c2410c" stroke-width="2.4" stroke-linejoin="round"/>
+<circle cx="820" cy="620" r="4.5" fill="#c2410c"/>
+<text x="832" y="624.5" font-size="12.5" fill="#1f2328" text-anchor="start">CH1 ×1 out</text>
+<text x="520" y="614" font-size="12" fill="#c2410c" text-anchor="start">CH1, ±14 V  →  A1</text>
+<polyline points="1010,455 1080,455" fill="none" stroke="#c2410c" stroke-width="2.4" stroke-linejoin="round"/>
+<circle cx="1010" cy="455" r="4.5" fill="#c2410c"/>
+<circle cx="1104" cy="455" r="24" fill="#d5dbe1" stroke="#1f2328" stroke-width="2"/><circle cx="1104" cy="455" r="5" fill="#1f2328"/>
+<text x="1138" y="453" font-size="13.5" fill="#1f2328" text-anchor="start" font-weight="700">CH2</text>
+<text x="1138" y="471" font-size="12" fill="#59636e" text-anchor="start">BNC, 1 MΩ</text>
+<text x="998" y="459.5" font-size="12.5" fill="#1f2328" text-anchor="end">CH2 in</text>
+<polyline points="1010,590 1080,590" fill="none" stroke="#c2410c" stroke-width="2.4" stroke-linejoin="round"/>
+<circle cx="1010" cy="590" r="4.5" fill="#c2410c"/>
+<circle cx="1104" cy="590" r="24" fill="#d5dbe1" stroke="#1f2328" stroke-width="2"/><circle cx="1104" cy="590" r="5" fill="#1f2328"/>
+<text x="1138" y="588" font-size="13.5" fill="#1f2328" text-anchor="start" font-weight="700">CH1</text>
+<text x="1138" y="606" font-size="12" fill="#59636e" text-anchor="start">BNC, 1 MΩ</text>
+<text x="998" y="594.5" font-size="12.5" fill="#1f2328" text-anchor="end">CH1 in</text>
+<polyline points="254,740 210,740" fill="none" stroke="#15803d" stroke-width="2.4" stroke-linejoin="round"/>
+<circle cx="210" cy="740" r="3.6" fill="#15803d"/>
+<text x="202" y="735" font-size="12" fill="#15803d" text-anchor="end">B9: 1 kHz square wave</text>
+<text x="202" y="752" font-size="12" fill="#15803d" text-anchor="end">touch with the probe to trim</text>
+<text x="28" y="830" font-size="13" fill="#1f2328" text-anchor="start">Each channel has two outputs: the ×1 pin for ±14 V and the ×5 pin for ±3 V. Choose the range by choosing the pin: ip a1 or ip a3.</text>
+<text x="28" y="852" font-size="13" fill="#1f2328" text-anchor="start">The BNC shells, the ground of the front end and the GND of the board are one node. That node is the ground of your computer.</text>
+<text x="28" y="878" font-size="12.5" fill="#b91c1c" text-anchor="start" font-weight="700">Calculated, not built or tested. Never connect mains, or anything wired to mains.</text>
+</svg>

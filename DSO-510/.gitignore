@@ -1,0 +1,32 @@
+# The generated code is not kept here: get-sdk brings it. Our code inside it is in protocol/regions.
+/sdk/*/protocol/
+/firmware/fw/adhoc/
+
+# What a generation leaves beside the description
+/protocol/AdHocDSO510/
+/protocol/AdHocDSO510_*/
+/protocol/AdHocDSO510.deployed.txt
+/protocol/AdHocDSO510.*.md
+
+# Builds
+build/
+dist/
+out/
+artifacts/
+node_modules/
+__pycache__/
+.dart_tool/
+.build/
+/sdk/go/bin/
+/sdk/rust/target/
+
+# Ready-made libraries ( https://github.com/AdHoc-Protocol/adhoc-crypto ) and what the gateway writes
+/sdk/java/jar/
+/sdk/swift/native/
+/sdk/typescript/gateway/pages.bin
+
+# Keys of the gateway's clients
+*.keys
+
+# FNIRSI's factory firmware is not ours to redistribute
+/APP_DSO-510_V*.bin

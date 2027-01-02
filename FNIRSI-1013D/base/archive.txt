@@ -1,0 +1,2 @@
+# https://github.com/mikljohansson/fnirsi-1013d-mcp, commit ee0142109909bd5a4e7637e85951eeee9430e3b2
+https://github.com/mikljohansson/fnirsi-1013d-mcp/archive/ee0142109909bd5a4e7637e85951eeee9430e3b2.tar.gz

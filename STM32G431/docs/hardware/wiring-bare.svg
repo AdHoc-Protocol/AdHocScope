@@ -1,0 +1,261 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 990" width="1240" height="990" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+<title>STM32G431 (DevEBox board): where to connect, without extra parts</title>
+<rect x="0.75" y="0.75" width="1238.5" height="988.5" rx="14" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
+<text x="28" y="38" font-size="21" fill="#1f2328" text-anchor="start" font-weight="700">STM32G431 (DevEBox board): where to connect, without extra parts</text>
+<text x="28" y="61" font-size="13" fill="#59636e" text-anchor="start">The names in the boxes are pin names (A1 is PA1). All logic lines and inputs take 0 to 3.3 V. PC4, the input C4, is not on the headers.</text>
+<rect x="28" y="77" width="14" height="14" rx="4" fill="#c2410c" stroke="none" stroke-width="1.5"/>
+<text x="48" y="89" font-size="12.5" fill="#1f2328" text-anchor="start">analog input</text>
+<rect x="141.2" y="77" width="14" height="14" rx="4" fill="#1d4ed8" stroke="none" stroke-width="1.5"/>
+<text x="161.2" y="89" font-size="12.5" fill="#1f2328" text-anchor="start">logic line</text>
+<rect x="241.2" y="77" width="14" height="14" rx="4" fill="#15803d" stroke="none" stroke-width="1.5"/>
+<text x="261.2" y="89" font-size="12.5" fill="#1f2328" text-anchor="start">generator output</text>
+<rect x="380.79999999999995" y="77" width="14" height="14" rx="4" fill="#b91c1c" stroke="none" stroke-width="1.5"/>
+<text x="400.79999999999995" y="89" font-size="12.5" fill="#1f2328" text-anchor="start">power</text>
+<rect x="447.79999999999995" y="77" width="14" height="14" rx="4" fill="#111827" stroke="none" stroke-width="1.5"/>
+<text x="467.79999999999995" y="89" font-size="12.5" fill="#1f2328" text-anchor="start">ground</text>
+<rect x="480" y="128" width="280" height="632" rx="12" fill="#eef4f3" stroke="#0f766e" stroke-width="2.5"/>
+<rect x="582" y="102" width="76" height="44" rx="4" fill="#d5dbe1" stroke="#6b7280" stroke-width="1.5"/>
+<text x="620" y="129" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="700">USB</text>
+<g transform="rotate(45 620 440)"><rect x="582" y="402" width="76" height="76" rx="5" fill="#30363d" stroke="none" stroke-width="1.5"/>
+</g><text x="620" y="438" font-size="11" fill="#fff" text-anchor="middle">STM32</text>
+<text x="620" y="453" font-size="11" fill="#fff" text-anchor="middle">G431CB</text>
+<text x="620" y="556" font-size="13" fill="#0f766e" text-anchor="middle" font-weight="700">DevEBox STM32G431C</text>
+<text x="620" y="575" font-size="11.5" fill="#59636e" text-anchor="middle">component side, USB up</text>
+<rect x="484" y="149" width="42" height="22" rx="4" fill="#b91c1c" stroke="#b91c1c" stroke-width="1.5"/>
+<text x="505" y="164.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">5V</text>
+<polyline points="484,160 458,160" fill="none" stroke="#b91c1c" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="400" y="150" width="58" height="20" rx="4" fill="#b91c1c" stroke="#b91c1c" stroke-width="1.5"/>
+<text x="429" y="164.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">5 V</text>
+<text x="392" y="164.5" font-size="12.5" fill="#1f2328" text-anchor="end">5 V (USB)</text>
+<rect x="484" y="179" width="42" height="22" rx="4" fill="#b91c1c" stroke="#b91c1c" stroke-width="1.5"/>
+<text x="505" y="194.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">3V3</text>
+<polyline points="484,190 458,190" fill="none" stroke="#b91c1c" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="400" y="180" width="58" height="20" rx="4" fill="#b91c1c" stroke="#b91c1c" stroke-width="1.5"/>
+<text x="429" y="194.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">3V3</text>
+<text x="392" y="194.5" font-size="12.5" fill="#1f2328" text-anchor="end">3.3 V output</text>
+<rect x="484" y="209" width="42" height="22" rx="4" fill="#111827" stroke="#111827" stroke-width="1.5"/>
+<text x="505" y="224.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">GND</text>
+<polyline points="484,220 458,220" fill="none" stroke="#111827" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="400" y="210" width="58" height="20" rx="4" fill="#111827" stroke="#111827" stroke-width="1.5"/>
+<text x="429" y="224.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">GND</text>
+<text x="392" y="224.5" font-size="12.5" fill="#1f2328" text-anchor="end">ground: to your circuit</text>
+<rect x="484" y="239" width="42" height="22" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="505" y="254.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">B12</text>
+<polyline points="484,250 458,250" fill="none" stroke="#1d4ed8" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="400" y="240" width="58" height="20" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="429" y="254.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">D12</text>
+<text x="392" y="254.5" font-size="12.5" fill="#1f2328" text-anchor="end">logic line D12, or analog input B12</text>
+<rect x="484" y="269" width="42" height="22" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="505" y="284.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">B13</text>
+<polyline points="484,280 458,280" fill="none" stroke="#1d4ed8" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="400" y="270" width="58" height="20" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="429" y="284.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">D13</text>
+<text x="392" y="284.5" font-size="12.5" fill="#1f2328" text-anchor="end">logic line D13</text>
+<rect x="484" y="299" width="42" height="22" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="505" y="314.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">B14</text>
+<polyline points="484,310 458,310" fill="none" stroke="#1d4ed8" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="400" y="300" width="58" height="20" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="429" y="314.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">D14</text>
+<text x="392" y="314.5" font-size="12.5" fill="#1f2328" text-anchor="end">logic line D14, or analog input B14</text>
+<rect x="484" y="329" width="42" height="22" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="505" y="344.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">B15</text>
+<polyline points="484,340 458,340" fill="none" stroke="#1d4ed8" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="400" y="330" width="58" height="20" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="429" y="344.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">D15</text>
+<text x="392" y="344.5" font-size="12.5" fill="#1f2328" text-anchor="end">logic line D15, or analog input B15</text>
+<rect x="484" y="359" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="505" y="374.5" font-size="12" fill="#59636e" text-anchor="middle">A8</text>
+<rect x="484" y="389" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="505" y="404.5" font-size="12" fill="#59636e" text-anchor="middle">A9</text>
+<rect x="484" y="419" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="505" y="434.5" font-size="12" fill="#59636e" text-anchor="middle">A10</text>
+<rect x="484" y="449" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="505" y="464.5" font-size="12" fill="#59636e" text-anchor="middle">A11</text>
+<polyline points="484,460 458,460" fill="none" stroke="#6b7280" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="400" y="450" width="58" height="20" rx="4" fill="#ffffff" stroke="#6b7280" stroke-width="1.5"/>
+<text x="429" y="464.3" font-size="11.5" fill="#6b7280" text-anchor="middle" font-weight="700">USB</text>
+<text x="392" y="464.5" font-size="12.5" fill="#1f2328" text-anchor="end">USB D−, leave free</text>
+<rect x="484" y="479" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="505" y="494.5" font-size="12" fill="#59636e" text-anchor="middle">A12</text>
+<polyline points="484,490 458,490" fill="none" stroke="#6b7280" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="400" y="480" width="58" height="20" rx="4" fill="#ffffff" stroke="#6b7280" stroke-width="1.5"/>
+<text x="429" y="494.3" font-size="11.5" fill="#6b7280" text-anchor="middle" font-weight="700">USB</text>
+<text x="392" y="494.5" font-size="12.5" fill="#1f2328" text-anchor="end">USB D+, leave free</text>
+<rect x="484" y="509" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="505" y="524.5" font-size="12" fill="#59636e" text-anchor="middle">A15</text>
+<rect x="484" y="539" width="42" height="22" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="505" y="554.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">B3</text>
+<polyline points="484,550 458,550" fill="none" stroke="#1d4ed8" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="400" y="540" width="58" height="20" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="429" y="554.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">D3</text>
+<text x="392" y="554.5" font-size="12.5" fill="#1f2328" text-anchor="end">logic line D3</text>
+<rect x="484" y="569" width="42" height="22" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="505" y="584.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">B4</text>
+<polyline points="484,580 458,580" fill="none" stroke="#1d4ed8" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="400" y="570" width="58" height="20" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="429" y="584.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">D4</text>
+<text x="392" y="584.5" font-size="12.5" fill="#1f2328" text-anchor="end">logic line D4</text>
+<rect x="484" y="599" width="42" height="22" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="505" y="614.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">B5</text>
+<polyline points="484,610 458,610" fill="none" stroke="#1d4ed8" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="400" y="600" width="58" height="20" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="429" y="614.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">D5</text>
+<text x="392" y="614.5" font-size="12.5" fill="#1f2328" text-anchor="end">logic line D5</text>
+<rect x="484" y="629" width="42" height="22" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="505" y="644.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">B6</text>
+<polyline points="484,640 458,640" fill="none" stroke="#1d4ed8" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="400" y="630" width="58" height="20" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="429" y="644.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">D6</text>
+<text x="392" y="644.5" font-size="12.5" fill="#1f2328" text-anchor="end">logic line D6</text>
+<rect x="484" y="659" width="42" height="22" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="505" y="674.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">B7</text>
+<polyline points="484,670 458,670" fill="none" stroke="#1d4ed8" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="400" y="660" width="58" height="20" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="429" y="674.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">D7</text>
+<text x="392" y="674.5" font-size="12.5" fill="#1f2328" text-anchor="end">logic line D7</text>
+<rect x="484" y="689" width="42" height="22" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="505" y="704.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">B8</text>
+<polyline points="484,700 458,700" fill="none" stroke="#1d4ed8" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="400" y="690" width="58" height="20" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="429" y="704.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">D8</text>
+<text x="392" y="704.5" font-size="12.5" fill="#1f2328" text-anchor="end">D8. Also BOOT0: not high at reset</text>
+<rect x="484" y="719" width="42" height="22" rx="4" fill="#15803d" stroke="#15803d" stroke-width="1.5"/>
+<text x="505" y="734.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">B9</text>
+<polyline points="484,730 458,730" fill="none" stroke="#15803d" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="400" y="720" width="58" height="20" rx="4" fill="#15803d" stroke="#15803d" stroke-width="1.5"/>
+<text x="429" y="734.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">SQR</text>
+<text x="392" y="734.5" font-size="12.5" fill="#1f2328" text-anchor="end">square output, ON from power-up; also D9</text>
+<rect x="714" y="149" width="42" height="22" rx="4" fill="#b91c1c" stroke="#b91c1c" stroke-width="1.5"/>
+<text x="735" y="164.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">3V3</text>
+<polyline points="756,160 782,160" fill="none" stroke="#b91c1c" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="782" y="150" width="58" height="20" rx="4" fill="#b91c1c" stroke="#b91c1c" stroke-width="1.5"/>
+<text x="811" y="164.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">3V3</text>
+<text x="848" y="164.5" font-size="12.5" fill="#1f2328" text-anchor="start">3.3 V output</text>
+<rect x="714" y="179" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="735" y="194.5" font-size="12" fill="#59636e" text-anchor="middle">VDDA</text>
+<rect x="714" y="209" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="735" y="224.5" font-size="12" fill="#59636e" text-anchor="middle">VR+</text>
+<rect x="714" y="239" width="42" height="22" rx="4" fill="#111827" stroke="#111827" stroke-width="1.5"/>
+<text x="735" y="254.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">GND</text>
+<polyline points="756,250 782,250" fill="none" stroke="#111827" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="782" y="240" width="58" height="20" rx="4" fill="#111827" stroke="#111827" stroke-width="1.5"/>
+<text x="811" y="254.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">GND</text>
+<text x="848" y="254.5" font-size="12.5" fill="#1f2328" text-anchor="start">ground: to your circuit</text>
+<rect x="714" y="269" width="42" height="22" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="735" y="284.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">B11</text>
+<polyline points="756,280 782,280" fill="none" stroke="#1d4ed8" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="782" y="270" width="58" height="20" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="811" y="284.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">D11</text>
+<text x="848" y="284.5" font-size="12.5" fill="#1f2328" text-anchor="start">logic line D11, or analog input B11</text>
+<rect x="714" y="299" width="42" height="22" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="735" y="314.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">B10</text>
+<polyline points="756,310 782,310" fill="none" stroke="#1d4ed8" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="782" y="300" width="58" height="20" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="811" y="314.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">D10</text>
+<text x="848" y="314.5" font-size="12.5" fill="#1f2328" text-anchor="start">logic line D10</text>
+<rect x="714" y="329" width="42" height="22" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="735" y="344.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">B2</text>
+<polyline points="756,340 782,340" fill="none" stroke="#1d4ed8" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="782" y="330" width="58" height="20" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="811" y="344.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">D2</text>
+<text x="848" y="344.5" font-size="12.5" fill="#1f2328" text-anchor="start">logic line D2, or analog input B2</text>
+<rect x="714" y="359" width="42" height="22" rx="4" fill="#15803d" stroke="#15803d" stroke-width="1.5"/>
+<text x="735" y="374.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">B1</text>
+<polyline points="756,370 782,370" fill="none" stroke="#15803d" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="782" y="360" width="58" height="20" rx="4" fill="#15803d" stroke="#15803d" stroke-width="1.5"/>
+<text x="811" y="374.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">WAVE</text>
+<text x="848" y="374.5" font-size="12.5" fill="#1f2328" text-anchor="start">waveform output; else D1 or analog input B1</text>
+<rect x="714" y="389" width="42" height="22" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="735" y="404.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">B0</text>
+<polyline points="756,400 782,400" fill="none" stroke="#1d4ed8" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="782" y="390" width="58" height="20" rx="4" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="1.5"/>
+<text x="811" y="404.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">D0</text>
+<text x="848" y="404.5" font-size="12.5" fill="#1f2328" text-anchor="start">logic line D0, or analog input B0</text>
+<rect x="714" y="419" width="42" height="22" rx="4" fill="#c2410c" stroke="#c2410c" stroke-width="1.5"/>
+<text x="735" y="434.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">A7</text>
+<polyline points="756,430 782,430" fill="none" stroke="#c2410c" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="782" y="420" width="58" height="20" rx="4" fill="#c2410c" stroke="#c2410c" stroke-width="1.5"/>
+<text x="811" y="434.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">CH2</text>
+<text x="848" y="434.5" font-size="12.5" fill="#1f2328" text-anchor="start">analog input A7: your signal, 0 to 3.3 V</text>
+<rect x="714" y="449" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="735" y="464.5" font-size="12" fill="#59636e" text-anchor="middle">A6</text>
+<polyline points="756,460 782,460" fill="none" stroke="#c2410c" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="782" y="450" width="58" height="20" rx="4" fill="#ffffff" stroke="#c2410c" stroke-width="1.5"/>
+<text x="811" y="464.3" font-size="11.5" fill="#c2410c" text-anchor="middle" font-weight="700">A6</text>
+<text x="848" y="464.5" font-size="12.5" fill="#1f2328" text-anchor="start">analog input A6</text>
+<rect x="714" y="479" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="735" y="494.5" font-size="12" fill="#59636e" text-anchor="middle">A5</text>
+<polyline points="756,490 782,490" fill="none" stroke="#c2410c" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="782" y="480" width="58" height="20" rx="4" fill="#ffffff" stroke="#c2410c" stroke-width="1.5"/>
+<text x="811" y="494.3" font-size="11.5" fill="#c2410c" text-anchor="middle" font-weight="700">A5</text>
+<text x="848" y="494.5" font-size="12.5" fill="#1f2328" text-anchor="start">analog input A5</text>
+<rect x="714" y="509" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="735" y="524.5" font-size="12" fill="#59636e" text-anchor="middle">A4</text>
+<polyline points="756,520 782,520" fill="none" stroke="#c2410c" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="782" y="510" width="58" height="20" rx="4" fill="#ffffff" stroke="#c2410c" stroke-width="1.5"/>
+<text x="811" y="524.3" font-size="11.5" fill="#c2410c" text-anchor="middle" font-weight="700">A4</text>
+<text x="848" y="524.5" font-size="12.5" fill="#1f2328" text-anchor="start">analog input A4</text>
+<rect x="714" y="539" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="735" y="554.5" font-size="12" fill="#59636e" text-anchor="middle">A3</text>
+<polyline points="756,550 782,550" fill="none" stroke="#c2410c" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="782" y="540" width="58" height="20" rx="4" fill="#ffffff" stroke="#c2410c" stroke-width="1.5"/>
+<text x="811" y="554.3" font-size="11.5" fill="#c2410c" text-anchor="middle" font-weight="700">A3</text>
+<text x="848" y="554.5" font-size="12.5" fill="#1f2328" text-anchor="start">analog input A3</text>
+<rect x="714" y="569" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="735" y="584.5" font-size="12" fill="#59636e" text-anchor="middle">A2</text>
+<polyline points="756,580 782,580" fill="none" stroke="#c2410c" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="782" y="570" width="58" height="20" rx="4" fill="#ffffff" stroke="#c2410c" stroke-width="1.5"/>
+<text x="811" y="584.3" font-size="11.5" fill="#c2410c" text-anchor="middle" font-weight="700">A2</text>
+<text x="848" y="584.5" font-size="12.5" fill="#1f2328" text-anchor="start">analog input A2</text>
+<rect x="714" y="599" width="42" height="22" rx="4" fill="#c2410c" stroke="#c2410c" stroke-width="1.5"/>
+<text x="735" y="614.5" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">A1</text>
+<polyline points="756,610 782,610" fill="none" stroke="#c2410c" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="782" y="600" width="58" height="20" rx="4" fill="#c2410c" stroke="#c2410c" stroke-width="1.5"/>
+<text x="811" y="614.3" font-size="11.5" fill="#ffffff" text-anchor="middle" font-weight="700">CH1</text>
+<text x="848" y="614.5" font-size="12.5" fill="#1f2328" text-anchor="start">analog input A1: your signal, 0 to 3.3 V</text>
+<rect x="714" y="629" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="735" y="644.5" font-size="12" fill="#59636e" text-anchor="middle">A0</text>
+<polyline points="756,640 782,640" fill="none" stroke="#c2410c" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="782" y="630" width="58" height="20" rx="4" fill="#ffffff" stroke="#c2410c" stroke-width="1.5"/>
+<text x="811" y="644.3" font-size="11.5" fill="#c2410c" text-anchor="middle" font-weight="700">A0</text>
+<text x="848" y="644.5" font-size="12.5" fill="#1f2328" text-anchor="start">analog input A0 (button K1 is on this pin too)</text>
+<rect x="714" y="659" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="735" y="674.5" font-size="12" fill="#59636e" text-anchor="middle">C15</text>
+<rect x="714" y="689" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="735" y="704.5" font-size="12" fill="#59636e" text-anchor="middle">C14</text>
+<rect x="714" y="719" width="42" height="22" rx="4" fill="#ffffff" stroke="#9aa4ae" stroke-width="1.5"/>
+<text x="735" y="734.5" font-size="12" fill="#59636e" text-anchor="middle">C13</text>
+<polyline points="756,730 782,730" fill="none" stroke="#6b7280" stroke-width="1.6" stroke-linejoin="round"/>
+<rect x="782" y="720" width="58" height="20" rx="4" fill="#ffffff" stroke="#6b7280" stroke-width="1.5"/>
+<text x="811" y="734.3" font-size="11.5" fill="#6b7280" text-anchor="middle" font-weight="700">LED</text>
+<text x="848" y="734.5" font-size="12.5" fill="#1f2328" text-anchor="start">LED D2 on the board</text>
+<rect x="28" y="790" width="520" height="150" rx="10" fill="none" stroke="#d0d7de" stroke-width="1.5"/>
+<text x="44" y="816" font-size="13.5" fill="#1f2328" text-anchor="start" font-weight="700">Recommended at every input wire (no amplifier needed)</text>
+<text x="44" y="882" font-size="13" fill="#1f2328" text-anchor="start">your signal</text>
+<polyline points="120,878 168,878" fill="none" stroke="#c2410c" stroke-width="2.2" stroke-linejoin="round"/>
+<rect x="168" y="869" width="60" height="18" rx="4" fill="#fff" stroke="#1f2328" stroke-width="1.5"/>
+<text x="198" y="882" font-size="11.5" fill="#1f2328" text-anchor="middle">100 Ω</text>
+<polyline points="228,878 448,878" fill="none" stroke="#c2410c" stroke-width="2.2" stroke-linejoin="round"/>
+<circle cx="328" cy="878" r="3.6" fill="#c2410c"/>
+<text x="456" y="882" font-size="13" fill="#1f2328" text-anchor="start" font-weight="700">board pin</text>
+<polyline points="328,840 328,916" fill="none" stroke="#1f2328" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M320 865 L336 865 L328 853 Z" fill="#1f2328"/>
+<polyline points="320,852 336,852" fill="none" stroke="#1f2328" stroke-width="1.8" stroke-linejoin="round"/>
+<path d="M320 903 L336 903 L328 891 Z" fill="#1f2328"/>
+<polyline points="320,890 336,890" fill="none" stroke="#1f2328" stroke-width="1.8" stroke-linejoin="round"/>
+<text x="342" y="842" font-size="12" fill="#b91c1c" text-anchor="start" font-weight="700">3.3 V</text>
+<text x="342" y="922" font-size="12" fill="#1f2328" text-anchor="start" font-weight="700">GND</text>
+<text x="314" y="906" font-size="11.5" fill="#59636e" text-anchor="end">BAT54S</text>
+<text x="44" y="932" font-size="11.5" fill="#59636e" text-anchor="start">Helps against short spikes. It does not allow a higher or a negative voltage for long.</text>
+<rect x="642" y="790" width="570" height="150" rx="10" fill="none" stroke="#d0d7de" stroke-width="1.5"/>
+<text x="658" y="816" font-size="13.5" fill="#1f2328" text-anchor="start" font-weight="700">Generator outputs</text>
+<text x="658" y="849" font-size="13" fill="#1f2328" text-anchor="start" font-weight="700">board pin</text>
+<polyline points="734,845 782,845" fill="none" stroke="#15803d" stroke-width="2.2" stroke-linejoin="round"/>
+<rect x="782" y="836" width="60" height="18" rx="4" fill="#fff" stroke="#1f2328" stroke-width="1.5"/>
+<text x="812" y="849" font-size="11.5" fill="#1f2328" text-anchor="middle">220 Ω</text>
+<polyline points="842,845 902,845" fill="none" stroke="#15803d" stroke-width="2.2" stroke-linejoin="round"/>
+<text x="910" y="849" font-size="13" fill="#1f2328" text-anchor="start">output to your circuit (ground together)</text>
+<text x="658" y="878" font-size="12.5" fill="#1f2328" text-anchor="start">B9 puts out 1 kHz from power-up. Switch a generator off before you</text>
+<text x="658" y="898" font-size="12.5" fill="#1f2328" text-anchor="start">connect a signal to its pin. The resistor protects both sides.</text>
+<text x="28" y="970" font-size="12.5" fill="#b91c1c" text-anchor="start" font-weight="700">Never connect mains, or anything wired to mains. The ground of the board is the ground of your computer.</text>
+</svg>

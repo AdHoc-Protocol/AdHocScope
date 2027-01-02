@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<!-- The page of a repair job ( /j of the gateway, JobWeb.cs ): the person adds photos of the board or the car, sees
+     where the AI wants the probes, does it and answers. One file, no libraries. -->
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AdHocScope - job</title>
+<style>
+  :root { --bg: #14171d; --panel: #1f242d; --ink: #e6e9ef; --dim: #9aa3b2; --line: #343b48; --accent: #ffd21f; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); font: 16px/1.4 system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header { padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  #title { color: var(--dim); font-size: 13px; }
+  #report { color: var(--dim); font-size: 13px; }
+  .fixed { color: #40a0ff; }
+  #step { font-size: 19px; margin: 4px 0; white-space: pre-wrap; }
+  #step.new { animation: flash 0.6s 4; }
+  #grounds { border: 2px solid var(--accent); border-radius: 8px; padding: 6px 10px; margin: 4px 0; font-size: 15px; }
+  @keyframes flash { 50% { background: #5a4a00; } }
+  #legend div { font-size: 14px; }
+  #note-ai { font-size: 15px; margin: 4px 0; white-space: pre-wrap; }
+  #legend b { display: inline-block; min-width: 2.6em; text-align: center; border-radius: 4px; margin-right: 6px; color: #000; }
+  .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 6px; }
+  button, input[type=text], label.button { font: inherit; border: 1px solid var(--line); border-radius: 8px; background: #2b323e; color: var(--ink); padding: 8px 14px; }
+  button, label.button { cursor: pointer; }
+  button.main { background: #2f7d32; border-color: #2f7d32; }
+  button.on { outline: 2px solid var(--accent); }
+  input[type=text] { flex: 1; min-width: 8em; }
+  #tabs { overflow-x: auto; flex-wrap: nowrap; }
+  #tabs button { white-space: nowrap; }
+  main { flex: 1; min-height: 45vh; position: relative; overflow: hidden; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; }
+  #empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 24px; color: var(--dim); }
+  #zoom { position: absolute; right: 8px; bottom: 8px; display: flex; gap: 6px; }
+  footer { padding: 6px 12px calc(6px + env(safe-area-inset-bottom)); background: var(--panel); border-top: 1px solid var(--line); max-height: 30vh; overflow: auto; }
+  #points div { font-size: 14px; }
+  .ok { color: #5fd773; } .bad { color: #ff6464; } .q { color: var(--dim); }
+  #say { font-size: 13px; color: var(--dim); min-height: 1.2em; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <div id="title"></div>
+  <a id="report" target="_blank" hidden>report</a>
+  <div id="step"></div>
+  <div id="grounds" data-t="grounds" hidden></div>
+  <div id="legend"></div>
+  <div id="note-ai" hidden></div>
+  <div class="row" id="answers">
+    <button class="main" data-verdict="done" data-t="done"></button>
+    <button data-verdict="cant" data-t="cant"></button>
+    <button data-verdict="unsure" data-t="unsure"></button>
+  </div>
+  <div class="row">
+    <input type="text" id="note" data-placeholder="note">
+    <button data-verdict="note" data-t="send"></button>
+  </div>
+  <div id="say"></div>
+</header>
+<div class="row" style="padding: 0 12px 6px; background: var(--panel)">
+  <div class="row" id="tabs" style="flex: 1; margin: 0"></div>
+  <label class="button"><span data-t="addPhoto"></span><input type="file" id="file" accept="image/*" multiple hidden></label>
+</div>
+<main>
+  <canvas id="view"></canvas>
+  <div id="empty" data-t="noPhotos"></div>
+  <div id="zoom"><button id="show" data-t="show"></button><button id="fit" data-t="fit"></button><button id="plus">+</button><button id="minus">&minus;</button></div>
+</main>
+<footer><div id="points"></div></footer>
+<script>
+"use strict";
+const WORDS = {
+  en: { done: "Done", cant: "I cannot", unsure: "Not sure", send: "Send", note: "Tell the AI ...", addPhoto: "Add photo", show: "Show the place", fit: "Whole", waiting: "Waiting for the AI ...", noPhotos: "Add photos of the board (both sides), of the engine bay, a connector or a wiring diagram. The AI looks at them and marks where to put the probes.", step: "Step", sent: "Sent", uploading: "Uploading", failed: "Not sent", points: "Measured", tapHint: "Tap the photo to point at a place", lost: "The gateway does not answer", ch1: "Probe CH1", ch2: "Probe CH2", gnd: "Ground clip", look: "Look here", grounds: "The ground clips of both probes are one wire inside the instrument. Clip both to one and the same ground only - never to two different supplies, never to anything powered by the mains." },
+  ru: { done: "Готово", cant: "Не могу", unsure: "Не уверен(а)", send: "Отправить", note: "Написать ИИ ...", addPhoto: "Добавить фото", show: "Показать место", fit: "Целиком", waiting: "Ждём ИИ ...", noPhotos: "Добавьте фото платы (с двух сторон), моторного отсека, разъёма или схемы. ИИ посмотрит и отметит, куда ставить щупы.", step: "Шаг", sent: "Отправлено", uploading: "Загрузка", failed: "Не отправлено", points: "Измерено", tapHint: "Коснитесь фото, чтобы показать место", lost: "Шлюз не отвечает", ch1: "Щуп CH1", ch2: "Щуп CH2", gnd: "Зажим земли", look: "Посмотрите сюда", grounds: "Зажимы земли обоих щупов соединены внутри прибора. Цепляйте оба только к одной и той же земле - никогда к двум разным источникам питания и ни к чему, что питается от сети." },
+  de: { done: "Erledigt", cant: "Geht nicht", unsure: "Unsicher", send: "Senden", note: "An die KI schreiben ...", addPhoto: "Foto hinzufügen", show: "Stelle zeigen", fit: "Ganz", waiting: "Warten auf die KI ...", noPhotos: "Fotos der Platine (beide Seiten), des Motorraums, eines Steckers oder Schaltplans hinzufügen. Die KI sieht sie an und markiert, wo die Tastköpfe hin sollen.", step: "Schritt", sent: "Gesendet", uploading: "Hochladen", failed: "Nicht gesendet", points: "Gemessen", tapHint: "Tippen Sie auf das Foto, um eine Stelle zu zeigen", lost: "Das Gateway antwortet nicht", ch1: "Tastkopf CH1", ch2: "Tastkopf CH2", gnd: "Masseklemme", look: "Hier ansehen", grounds: "Die Masseklemmen beider Tastköpfe sind im Gerät verbunden. Beide nur an ein und dieselbe Masse - nie an zwei verschiedene Versorgungen, nie an etwas, das am Netz hängt." },
+  es: { done: "Hecho", cant: "No puedo", unsure: "No estoy seguro", send: "Enviar", note: "Escribir a la IA ...", addPhoto: "Añadir foto", show: "Mostrar el punto", fit: "Entera", waiting: "Esperando a la IA ...", noPhotos: "Añada fotos de la placa (por ambos lados), del vano motor, de un conector o de un esquema. La IA las mira y marca dónde poner las sondas.", step: "Paso", sent: "Enviado", uploading: "Subiendo", failed: "No enviado", points: "Medido", tapHint: "Toque la foto para señalar un punto", lost: "La pasarela no responde", ch1: "Sonda CH1", ch2: "Sonda CH2", gnd: "Pinza de masa", look: "Mire aquí", grounds: "Las pinzas de masa de las dos sondas están unidas dentro del instrumento. Conecte ambas solo a la misma masa: nunca a dos alimentaciones distintas ni a nada alimentado por la red." },
+  fr: { done: "Fait", cant: "Impossible", unsure: "Pas sûr", send: "Envoyer", note: "Écrire à l'IA ...", addPhoto: "Ajouter une photo", show: "Montrer l'endroit", fit: "Entière", waiting: "En attente de l'IA ...", noPhotos: "Ajoutez des photos de la carte (les deux faces), du compartiment moteur, d'un connecteur ou d'un schéma. L'IA les regarde et marque où placer les sondes.", step: "Étape", sent: "Envoyé", uploading: "Envoi", failed: "Non envoyé", points: "Mesuré", tapHint: "Touchez la photo pour désigner un endroit", lost: "La passerelle ne répond pas", ch1: "Sonde CH1", ch2: "Sonde CH2", gnd: "Pince de masse", look: "Regardez ici", grounds: "Les pinces de masse des deux sondes sont reliées dans l'appareil. Branchez les deux sur une seule et même masse : jamais sur deux alimentations différentes, jamais sur ce qui est alimenté par le secteur." },
+  it: { done: "Fatto", cant: "Non posso", unsure: "Non sono sicuro", send: "Invia", note: "Scrivi all'IA ...", addPhoto: "Aggiungi foto", show: "Mostra il punto", fit: "Intera", waiting: "In attesa dell'IA ...", noPhotos: "Aggiungi foto della scheda (entrambi i lati), del vano motore, di un connettore o di uno schema. L'IA le guarda e segna dove mettere le sonde.", step: "Passo", sent: "Inviato", uploading: "Caricamento", failed: "Non inviato", points: "Misurato", tapHint: "Tocca la foto per indicare un punto", lost: "Il gateway non risponde", ch1: "Sonda CH1", ch2: "Sonda CH2", gnd: "Pinza di massa", look: "Guarda qui", grounds: "Le pinze di massa delle due sonde sono unite dentro lo strumento. Collegatele entrambe solo alla stessa massa: mai a due alimentazioni diverse, mai a qualcosa alimentato dalla rete." },
+  ja: { done: "完了", cant: "できない", unsure: "わからない", send: "送信", note: "AI に伝える ...", addPhoto: "写真を追加", show: "場所を表示", fit: "全体", waiting: "AI を待っています ...", noPhotos: "基板（両面）、エンジンルーム、コネクタ、配線図の写真を追加してください。AI が確認してプローブの位置を示します。", step: "手順", sent: "送信しました", uploading: "アップロード中", failed: "送信できません", points: "測定結果", tapHint: "写真をタップして場所を指します", lost: "ゲートウェイが応答しません", ch1: "プローブ CH1", ch2: "プローブ CH2", gnd: "グランドクリップ", look: "ここを見てください", grounds: "2本のプローブのグランドクリップは機器内部でつながっています。必ず同じ1つのグランドに接続してください。異なる電源や、商用電源につながる物には絶対に接続しないでください。" },
+  ko: { done: "완료", cant: "할 수 없음", unsure: "잘 모르겠음", send: "보내기", note: "AI에게 쓰기 ...", addPhoto: "사진 추가", show: "위치 보기", fit: "전체", waiting: "AI를 기다리는 중 ...", noPhotos: "보드(양면), 엔진룸, 커넥터 또는 배선도의 사진을 추가하세요. AI가 보고 프로브를 댈 곳을 표시합니다.", step: "단계", sent: "보냈습니다", uploading: "업로드 중", failed: "보내지 못함", points: "측정값", tapHint: "사진을 눌러 위치를 가리키세요", lost: "게이트웨이가 응답하지 않습니다", ch1: "프로브 CH1", ch2: "프로브 CH2", gnd: "접지 클립", look: "여기를 보세요", grounds: "두 프로브의 접지 클립은 계측기 내부에서 연결되어 있습니다. 반드시 같은 하나의 접지에만 연결하세요. 서로 다른 전원이나 상용 전원에 연결된 곳에는 절대 연결하지 마세요." },
+  pl: { done: "Gotowe", cant: "Nie mogę", unsure: "Nie wiem", send: "Wyślij", note: "Napisz do AI ...", addPhoto: "Dodaj zdjęcie", show: "Pokaż miejsce", fit: "Całość", waiting: "Czekamy na AI ...", noPhotos: "Dodaj zdjęcia płytki (z obu stron), komory silnika, złącza lub schematu. AI je obejrzy i zaznaczy, gdzie przyłożyć sondy.", step: "Krok", sent: "Wysłano", uploading: "Wysyłanie", failed: "Nie wysłano", points: "Zmierzone", tapHint: "Dotknij zdjęcia, aby wskazać miejsce", lost: "Brama nie odpowiada", ch1: "Sonda CH1", ch2: "Sonda CH2", gnd: "Zacisk masy", look: "Spójrz tutaj", grounds: "Zaciski masy obu sond są połączone wewnątrz przyrządu. Oba zapinaj tylko do jednej i tej samej masy - nigdy do dwóch różnych zasilań ani do niczego zasilanego z sieci." },
+  pt: { done: "Feito", cant: "Não consigo", unsure: "Não sei", send: "Enviar", note: "Escrever à IA ...", addPhoto: "Adicionar foto", show: "Mostrar o ponto", fit: "Inteira", waiting: "A aguardar a IA ...", noPhotos: "Adicione fotos da placa (dos dois lados), do compartimento do motor, de um conector ou de um esquema. A IA observa-as e marca onde colocar as pontas.", step: "Passo", sent: "Enviado", uploading: "A enviar", failed: "Não enviado", points: "Medido", tapHint: "Toque na foto para indicar um ponto", lost: "O gateway não responde", ch1: "Ponta CH1", ch2: "Ponta CH2", gnd: "Pinça de massa", look: "Veja aqui", grounds: "As pinças de massa das duas pontas estão ligadas dentro do instrumento. Prenda ambas apenas à mesma massa: nunca a duas alimentações diferentes, nunca a algo ligado à rede." },
+  vi: { done: "Xong", cant: "Không làm được", unsure: "Không chắc", send: "Gửi", note: "Nhắn cho AI ...", addPhoto: "Thêm ảnh", show: "Hiện vị trí", fit: "Toàn bộ", waiting: "Đang chờ AI ...", noPhotos: "Thêm ảnh bo mạch (cả hai mặt), khoang máy, giắc cắm hoặc sơ đồ mạch. AI sẽ xem và đánh dấu chỗ đặt que đo.", step: "Bước", sent: "Đã gửi", uploading: "Đang tải lên", failed: "Chưa gửi được", points: "Đã đo", tapHint: "Chạm vào ảnh để chỉ vị trí", lost: "Gateway không trả lời", ch1: "Que đo CH1", ch2: "Que đo CH2", gnd: "Kẹp mass", look: "Xem chỗ này", grounds: "Kẹp mass của hai que đo nối chung bên trong máy. Chỉ kẹp cả hai vào cùng một mass - không bao giờ vào hai nguồn khác nhau hay vào thứ gì dùng điện lưới." },
+  zh: { done: "完成", cant: "做不到", unsure: "不确定", send: "发送", note: "告诉 AI ...", addPhoto: "添加照片", show: "显示位置", fit: "整图", waiting: "等待 AI ...", noPhotos: "请添加电路板（正反两面）、发动机舱、插接器或电路图的照片。AI 会查看并标出探头位置。", step: "步骤", sent: "已发送", uploading: "上传中", failed: "发送失败", points: "测量结果", tapHint: "点击照片指出位置", lost: "网关无响应", ch1: "探头 CH1", ch2: "探头 CH2", gnd: "接地夹", look: "看这里", grounds: "两个探头的接地夹在仪器内部是相连的。两个都只能夹在同一个地上，绝不能夹到两个不同的电源上，也不能接到任何由市电供电的东西上。" },
+  "zh-TW": { done: "完成", cant: "做不到", unsure: "不確定", send: "傳送", note: "告訴 AI ...", addPhoto: "新增照片", show: "顯示位置", fit: "整張", waiting: "等待 AI ...", noPhotos: "請新增電路板（正反兩面）、引擎室、接頭或線路圖的照片。AI 會檢視並標出探棒位置。", step: "步驟", sent: "已傳送", uploading: "上傳中", failed: "傳送失敗", points: "量測結果", tapHint: "點按照片指出位置", lost: "閘道沒有回應", ch1: "探棒 CH1", ch2: "探棒 CH2", gnd: "接地夾", look: "看這裡", grounds: "兩支探棒的接地夾在儀器內部是相連的。兩個都只能夾在同一個接地點，絕不可夾到兩個不同的電源，也不可接到任何由市電供電的東西。" },
+};
+const tag = navigator.language || "en";
+const lang = /^zh-(TW|HK|MO)|Hant/i.test(tag) ? "zh-TW" : tag.slice(0, 2);
+const T = WORDS[lang] || WORDS.en;
+document.documentElement.lang = WORDS[lang] ? lang : "en";
+for (const e of document.querySelectorAll("[data-t]")) e.textContent = T[e.dataset.t];
+for (const e of document.querySelectorAll("[data-placeholder]")) e.placeholder = T[e.dataset.placeholder];
+
+const COLORS = { ch1: "#ffd21f", ch2: "#3de0e8", gnd: "#d0d4dc", look: "#ff5ad0" };
+const LABELS = { ch1: "CH1", ch2: "CH2", gnd: "GND", look: "?" };
+const base = location.pathname.replace(/\/+$/, "");
+const $ = id => document.getElementById(id);
+const canvas = $("view"), ctx = canvas.getContext("2d");
+
+let job = { photos: [], steps: [], answers: [], points: [] };
+let shown = null;           // id of the photo on the screen
+let images = new Map();
+let view = { scale: 1, x: 0, y: 0 };      // photo pixels -> canvas: v = (p - x) * scale
+let taps = [];
+let seenStep = "";
+
+const openStep = () => {
+  const last = job.steps[job.steps.length - 1];
+  return last && !job.answers.some(a => a.step === last.n && a.verdict !== "note") ? last : null;
+};
+
+function image(id) {
+  let img = images.get(id);
+  if (!img) {
+    img = new Image();
+    img.onload = () => { if (shown === id) { fit(); focusMarks(true); } };
+    img.src = `${base}/photo?id=${id}&job=${job.born || ""}`;
+    images.set(id, img);
+  }
+  return img;
+}
+
+function size() {
+  const r = canvas.getBoundingClientRect(), d = devicePixelRatio || 1;
+  if (canvas.width !== Math.round(r.width * d) || canvas.height !== Math.round(r.height * d)) {
+    canvas.width = Math.round(r.width * d);
+    canvas.height = Math.round(r.height * d);
+  }
+  return d;
+}
+
+function fit() {
+  const photo = job.photos.find(p => p.id === shown);
+  if (!photo) return;
+  size();
+  view.scale = Math.min(canvas.width / photo.width, canvas.height / photo.height);
+  view.x = (photo.width - canvas.width / view.scale) / 2;
+  view.y = (photo.height - canvas.height / view.scale) / 2;
+  draw();
+}
+
+// the marks of the step on this photo, or the first photo that has one
+function focusMarks(jump) {
+  const step = openStep();
+  if (!step || !step.marks.length) return;
+  if (jump && !step.marks.some(m => m.photo === shown)) choose(step.marks[0].photo);
+  const marks = step.marks.filter(m => m.photo === shown), photo = job.photos.find(p => p.id === shown);
+  if (!marks.length || !photo || !jump) return;
+  size();
+  const xs = marks.flatMap(m => [m.x, m.x2 ?? m.x, m.fromX ?? m.x]), ys = marks.flatMap(m => [m.y, m.y2 ?? m.y, m.fromY ?? m.y]);
+  const left = Math.min(...xs), right = Math.max(...xs), top = Math.min(...ys), bottom = Math.max(...ys);
+  const room = Math.max(right - left, bottom - top, Math.max(photo.width, photo.height) / 5) * 1.3;
+  view.scale = Math.min(canvas.width, canvas.height) / room;
+  view.x = (left + right) / 2 - canvas.width / view.scale / 2;
+  view.y = (top + bottom) / 2 - canvas.height / view.scale / 2;
+  draw();
+}
+
+function choose(id) {
+  if (shown === id) return;
+  shown = id;
+  tabs();
+  if (image(id).complete) fit(); else draw();
+}
+
+function label(x, y, text, color, d) {
+  ctx.font = `bold ${14 * d}px system-ui, sans-serif`;
+  const w = ctx.measureText(text).width + 10 * d, h = 20 * d;
+  x = Math.max(0, Math.min(x, canvas.width - w));
+  y = Math.max(h / 2, Math.min(y, canvas.height - h / 2));
+  ctx.fillStyle = color;
+  ctx.strokeStyle = "#000";
+  ctx.lineWidth = d;
+  ctx.fillRect(x, y - h / 2, w, h);
+  ctx.strokeRect(x, y - h / 2, w, h);
+  ctx.fillStyle = "#000";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, x + 5 * d, y + d);
+}
+
+function line(x0, y0, x1, y1, color, d) {
+  for (const [wide, tone] of [[7, "#000"], [3, color]]) {
+    ctx.strokeStyle = tone;
+    ctx.lineWidth = wide * d;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+  }
+}
+
+function draw() {
+  const d = size();
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const img = shown && images.get(shown);
+  if (!img || !img.complete) return;
+  const X = x => (x - view.x) * view.scale, Y = y => (y - view.y) * view.scale;
+  ctx.drawImage(img, X(0), Y(0), img.width * view.scale, img.height * view.scale);
+  ctx.lineCap = "round";
+  for (const p of job.points.filter(p => p.photo === shown && p.x != null)) {
+    const color = p.verdict === "ok" ? "#5fd773" : p.verdict === "bad" ? "#ff6464" : p.verdict === "fixed" ? "#40a0ff" : "#9aa3b2";
+    ctx.fillStyle = color; ctx.strokeStyle = "#000"; ctx.lineWidth = 2 * d;
+    ctx.beginPath(); ctx.arc(X(p.x), Y(p.y), 7 * d, 0, 7); ctx.fill(); ctx.stroke();
+    label(X(p.x) + 10 * d, Y(p.y), p.name, color, d);
+  }
+  const step = openStep();
+  for (const m of (step ? step.marks : []).filter(m => m.photo === shown)) {
+    const color = COLORS[m.role] || COLORS.look, x = X(m.x), y = Y(m.y);
+    if (m.x2 != null) {
+      const x2 = X(m.x2), y2 = Y(m.y2);
+      line(x, y, x2, y, color, d); line(x2, y, x2, y2, color, d); line(x2, y2, x, y2, color, d); line(x, y2, x, y, color, d);
+    } else {
+      for (const [wide, tone] of [[7, "#000"], [3, color]]) {
+        ctx.strokeStyle = tone; ctx.lineWidth = wide * d;
+        ctx.beginPath(); ctx.arc(x, y, 16 * d, 0, 7); ctx.stroke();
+      }
+      ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x, y, 3 * d, 0, 7); ctx.fill();
+    }
+    if (m.fromX != null) {
+      const fx = X(m.fromX), fy = Y(m.fromY), len = Math.hypot(x - fx, y - fy) || 1, ux = (x - fx) / len, uy = (y - fy) / len;
+      line(fx, fy, x, y, color, d);
+      line(x, y, x - (16 * ux - 9 * uy) * d, y - (16 * uy + 9 * ux) * d, color, d);
+      line(x, y, x - (16 * ux + 9 * uy) * d, y - (16 * uy - 9 * ux) * d, color, d);
+    }
+    label(x + 18 * d, y - 18 * d, `${step.n} ${LABELS[m.role] || "?"}`, color, d);
+  }
+  for (const t of taps.filter(t => t.photo === shown)) {
+    line(X(t.x) - 10 * d, Y(t.y) - 10 * d, X(t.x) + 10 * d, Y(t.y) + 10 * d, "#5fd773", d);
+    line(X(t.x) - 10 * d, Y(t.y) + 10 * d, X(t.x) + 10 * d, Y(t.y) - 10 * d, "#5fd773", d);
+  }
+}
+
+function tabs() {
+  $("tabs").replaceChildren(...job.photos.map(p => {
+    const b = document.createElement("button");
+    b.textContent = p.name;
+    b.className = p.id === shown ? "on" : "";
+    b.onclick = () => choose(p.id);
+    return b;
+  }));
+  $("empty").hidden = job.photos.length > 0;
+  $("zoom").hidden = job.photos.length === 0;
+}
+
+function render() {
+  const step = openStep();
+  $("title").textContent = job.title || "";
+  $("report").hidden = !job.points.length;
+  $("report").href = base + "/report";
+  $("step").textContent = step && step.text ? `${T.step} ${step.n}. ${step.text}` : T.waiting;
+  $("legend").replaceChildren(...(step ? step.marks : []).map(m => {
+    const row = document.createElement("div"), b = document.createElement("b");
+    b.textContent = LABELS[m.role] || "?";
+    b.style.background = COLORS[m.role] || COLORS.look;
+    row.append(b, `${T[m.role] || T.look}${m.say ? ": " + m.say : ""}`);
+    row.onclick = () => { choose(m.photo); focusMarks(true); };
+    return row;
+  }));
+  $("grounds").hidden = !step || !step.marks.some(m => m.role === "ch2");
+  $("note-ai").hidden = !job.note;
+  $("note-ai").textContent = job.note ? "AI: " + job.note : "";
+  $("answers").hidden = !step;
+  $("show").hidden = !step || !step.marks.length;
+  $("points").replaceChildren(...job.points.map(p => {
+    const row = document.createElement("div");
+    row.className = p.verdict === "ok" ? "ok" : p.verdict === "bad" ? "bad" : p.verdict === "fixed" ? "fixed" : "q";
+    row.textContent = `${p.name}: ${p.value}`;
+    return row;
+  }));
+  if (!job.photos.some(p => p.id === shown)) { shown = null; if (job.photos.length) choose(job.photos[0].id); }
+  tabs();
+  draw();
+}
+
+// a new instruction or a new mark: show it, and let a person who looks elsewhere know
+function arrived() {
+  const step = openStep();
+  const key = step ? `${step.n}|${step.text}|${step.marks.length}` : "";
+  if (key && key !== seenStep) {
+    seenStep = key;
+    $("step").classList.remove("new");
+    void $("step").offsetWidth;
+    $("step").classList.add("new");
+    if (navigator.vibrate) navigator.vibrate(200);
+    if (document.hidden) document.title = "● AdHocScope - job";
+    focusMarks(true);
+  }
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) document.title = "AdHocScope - job"; });
+
+let version = -1;
+async function poll() {
+  try {
+    const answer = await fetch(`${base}/state`, { cache: "no-store" });
+    if (!answer.ok) throw new Error(answer.status);
+    const next = await answer.json();
+    if (next.version !== version) {
+      version = next.version;
+      if (next.born !== job.born) { images.clear(); shown = null; seenStep = ""; taps = []; }   // another job: the ids repeat
+      job = next;
+      render();
+      arrived();
+    }
+    if ($("say").textContent === T.lost) $("say").textContent = "";
+  } catch { $("say").textContent = T.lost; }
+  setTimeout(poll, 1000);
+}
+
+async function answer(verdict) {
+  const note = $("note").value.trim();
+  if (verdict === "note" && !note && !taps.length) { $("say").textContent = T.tapHint; return; }
+  const marked = taps.map(t => `${t.photo}:${Math.round(t.x)}:${Math.round(t.y)}`).join(",");
+  try {
+    const sent = await fetch(`${base}/answer?verdict=${verdict}&taps=${marked}`, { method: "POST", body: note });
+    if (!sent.ok) throw new Error(sent.status);
+    $("note").value = "";
+    taps = [];
+    $("say").textContent = T.sent;
+    draw();
+  } catch { $("say").textContent = T.failed; }
+}
+for (const b of document.querySelectorAll("button[data-verdict]")) b.onclick = () => answer(b.dataset.verdict);
+
+// photos of any kind the browser reads go up as PNG, at most 3000 pixels on the long side, in parts
+async function upload(file) {
+  const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+  const scale = Math.min(1, 3000 / Math.max(bitmap.width, bitmap.height));
+  const c = document.createElement("canvas");
+  c.width = Math.round(bitmap.width * scale);
+  c.height = Math.round(bitmap.height * scale);
+  c.getContext("2d").drawImage(bitmap, 0, 0, c.width, c.height);
+  const blob = await new Promise(done => c.toBlob(done, "image/png"));
+  const part = 512 * 1024, of = Math.ceil(blob.size / part), id = Math.random().toString(36).slice(2);
+  const name = encodeURIComponent(file.name.replace(/\.[^.]*$/, ""));
+  for (let i = 0; i < of; i++) {
+    $("say").textContent = `${T.uploading} ${Math.round(i / of * 100)}%`;
+    const sent = await fetch(`${base}/photo?upload=${id}&part=${i}&of=${of}&name=${name}`, { method: "POST", body: blob.slice(i * part, (i + 1) * part) });
+    if (!sent.ok) throw new Error(await sent.text());
+  }
+  $("say").textContent = T.sent;
+}
+$("file").onchange = async () => {
+  for (const file of $("file").files)
+    try { await upload(file); }
+    catch (e) { $("say").textContent = `${T.failed}: ${e.message}`; }
+  $("file").value = "";
+};
+
+function zoom(factor, cx, cy) {
+  const px = view.x + cx / view.scale, py = view.y + cy / view.scale;
+  view.scale = Math.min(20, Math.max(0.02, view.scale * factor));
+  view.x = px - cx / view.scale;
+  view.y = py - cy / view.scale;
+  draw();
+}
+$("plus").onclick = () => zoom(1.5, canvas.width / 2, canvas.height / 2);
+$("minus").onclick = () => zoom(1 / 1.5, canvas.width / 2, canvas.height / 2);
+$("fit").onclick = fit;
+$("show").onclick = () => focusMarks(true);
+
+// one finger or the mouse moves, two fingers or the wheel zoom, a tap without a move points at a place
+const pointers = new Map();
+let moved = 0;
+const at = e => { const r = canvas.getBoundingClientRect(), d = devicePixelRatio || 1; return { x: (e.clientX - r.left) * d, y: (e.clientY - r.top) * d }; };
+canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); pointers.set(e.pointerId, at(e)); if (pointers.size === 1) moved = 0; };
+canvas.onpointermove = e => {
+  const was = pointers.get(e.pointerId);
+  if (!was) return;
+  const now = at(e);
+  moved += Math.abs(now.x - was.x) + Math.abs(now.y - was.y);
+  if (pointers.size === 2) {
+    const other = [...pointers].find(([id]) => id !== e.pointerId)[1];
+    const before = Math.hypot(was.x - other.x, was.y - other.y), after = Math.hypot(now.x - other.x, now.y - other.y);
+    if (before > 0) zoom(after / before, (now.x + other.x) / 2, (now.y + other.y) / 2);
+  } else {
+    view.x -= (now.x - was.x) / view.scale;
+    view.y -= (now.y - was.y) / view.scale;
+    draw();
+  }
+  pointers.set(e.pointerId, now);
+};
+const up = e => {
+  const was = pointers.get(e.pointerId);
+  pointers.delete(e.pointerId);
+  const photo = job.photos.find(p => p.id === shown);
+  if (!was || !photo || e.type !== "pointerup" || pointers.size || moved > 12 * (devicePixelRatio || 1)) return;
+  const x = view.x + was.x / view.scale, y = view.y + was.y / view.scale;
+  if (x < 0 || y < 0 || x > photo.width || y > photo.height) return;
+  const near = taps.findIndex(t => t.photo === shown && Math.hypot(t.x - x, t.y - y) * view.scale < 24);
+  if (near >= 0) taps.splice(near, 1); else taps.push({ photo: shown, x, y });
+  draw();
+};
+canvas.onpointerup = up;
+canvas.onpointercancel = up;
+canvas.addEventListener("wheel", e => { e.preventDefault(); const p = at(e); zoom(e.deltaY < 0 ? 1.2 : 1 / 1.2, p.x, p.y); }, { passive: false });
+new ResizeObserver(() => draw()).observe(canvas);
+
+tabs();
+poll();
+</script>
+</body>
+</html>

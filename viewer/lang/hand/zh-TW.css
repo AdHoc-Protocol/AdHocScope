@@ -1,0 +1,3 @@
+@font-face { font-family: "DSO Hand TC"; src: url("../../vendor/lxgw-wenkai-tc/lxgw-wenkai-tc-zh-TW.woff") format("woff"); font-display: block; }
+.hints:lang(zh-TW) { --hand: "DSO Hand", "DSO Hand TC"; }
+.hints:lang(zh-TW) > div > span { font-size: 15px; line-height: 19px; }

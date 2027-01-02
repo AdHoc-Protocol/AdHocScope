@@ -1,0 +1,2 @@
+# https://github.com/DavidClawson/OpenScope-2C53T, commit 0850244d3d83c4c47be65629a59d9e3f14531989
+https://github.com/DavidClawson/OpenScope-2C53T/archive/0850244d3d83c4c47be65629a59d9e3f14531989.tar.gz

@@ -1,0 +1,31 @@
+# The link of the oscilloscope: the generated code of host Hantek2xx2 of
+# common/protocol/AdHocScope.cs, and what the firmware needs on top of it. Nothing here touches
+# hardware, so the same code runs on a computer (sim/).
+[package]
+name = "hantek-link"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+rustc-hash = { path = "../shim/rustc-hash", default-features = false }
+
+# On a computer the AdHoc runtime has its TCP transport too; on the instrument only its core.
+[target.'cfg(not(target_os = "none"))'.dependencies]
+mio = { version = "1", features = ["os-poll", "net"] }
+parking_lot = "0.12"
+crossbeam-utils = "0.8"
+arc-swap = "1"
+socket2 = { version = "0.6", features = ["all"] }
+getrandom = "0.3"
+
+[features]
+# The parts of the runtime that only code of a host asks for; none of them here.
+web_socket = []
+tls = []
+relay = []
+dns = []
+udp = []
+ban = []
+admission = []
+wire = []

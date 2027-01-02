@@ -1,0 +1,24 @@
+# The virtual oscilloscope: the modules of the firmware (../src, through #[path]) on Linux, with
+# the lowest layer - processor, panel, USB, FPGA, multimeter chip - replaced by src/. It listens on
+# TCP and speaks the bytes of the USB serial port. Build and test it with --target host-tuple.
+#
+# It is its own workspace: nothing here is a part of the firmware.
+[package]
+name = "hantek-sim"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "sim"
+path = "src/main.rs"
+
+[dependencies]
+# The AdHoc code of host `Hantek2xx2` the firmware links: link/ with a manifest of its own, see
+# link/Cargo.toml. On a computer it pulls what the AdHoc library needs there (mio and others).
+hantek-link = { path = "link" }
+
+[profile.release]
+debug = 1
+
+[workspace]

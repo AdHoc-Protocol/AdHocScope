@@ -1,0 +1,2 @@
+# https://github.com/thomasj/hantek2xx2-fw, commit 278c6d5564adc4aaa02f055b6da89114aceba5d7
+https://github.com/thomasj/hantek2xx2-fw/archive/278c6d5564adc4aaa02f055b6da89114aceba5d7.tar.gz

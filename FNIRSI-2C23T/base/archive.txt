@@ -1,0 +1,2 @@
+# https://github.com/rosenrot00/OpenScope-2C23T, commit c50965ea6af3f08c8894e7579019f2cb20b060b0
+https://github.com/rosenrot00/OpenScope-2C23T/archive/c50965ea6af3f08c8894e7579019f2cb20b060b0.tar.gz

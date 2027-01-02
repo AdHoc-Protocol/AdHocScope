@@ -1,0 +1,25 @@
+[package]
+name = "hantek2xx2-fw"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Open firmware for the Hantek 2C42, 2C72, 2D42 and 2D72"
+
+# No crate from outside: the two below are in this repository.
+[dependencies]
+hantek-link = { path = "link" }
+rustc-hash = { path = "shim/rustc-hash", default-features = false }
+
+[profile.dev]
+opt-level = 1
+panic = "abort"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+debug = 2
+panic = "abort"
+
+[workspace]
+exclude = ["flasher", "pc", "link", "shim", "protocol", "tools"]

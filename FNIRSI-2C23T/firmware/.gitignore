@@ -1,0 +1,9 @@
+.DS_Store
+__pycache__/
+build/
+dist/
+F2C23T*.bin
+F2C23T*.zip
+*.elf
+*.map
+*.o

@@ -1,0 +1,3 @@
+@font-face { font-family: "DSO Hand JA"; src: url("../../vendor/yomogi/yomogi-ja.woff") format("woff"); font-display: block; }
+.hints:lang(ja) { --hand: "DSO Hand", "DSO Hand JA"; }
+.hints:lang(ja) > div > span { font-size: 15px; line-height: 19px; }

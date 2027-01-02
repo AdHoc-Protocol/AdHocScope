@@ -1,0 +1,50 @@
+/* The panel of controls put away ( panel.ts ), the same on every page. The page marks what is its panel with the class
+   "stowable", keeps the screen in <main> at the grid area "main", and says in its own style which columns its grid has
+   while body.stowed. body.wide, the screen alone, has no panel and no tab. The layouts here, by the size of the window:
+   a desk, a phone lying ( the panel beside the screen ), a phone upright ( the panel under it ). */
+
+html { overflow: hidden; } /* the panel waits beyond the edge: nothing may scroll to it */
+
+/* a tab on the border of the screen and the panel, in the margins of both */
+.stow-handle {
+    --way: x; /* which way a finger moves the panel */
+    grid-area: main; justify-self: end; align-self: center; position: relative; z-index: 6;
+    display: flex; align-items: center; justify-content: center; width: 16px; height: 76px; margin: 0 -8px 0 0; padding: 0;
+    background: var(--panel, #161a22); color: var(--muted, #8b93a5); border: 1px solid var(--line, #2a303c); border-radius: 8px;
+    cursor: pointer; touch-action: none;
+}
+.stow-handle::before { content: ""; position: absolute; inset: -10px -5px; } /* room for a finger */
+.stow-handle:hover { color: var(--text, #e6e9ef); }
+.stow-handle svg { flex: none; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+body.stowed .stow-handle { margin-right: 1px; }
+body.stowed .stow-handle svg { transform: rotate(180deg); }
+body.wide .stow-handle { display: none; }
+
+.stowable { touch-action: pan-y; } /* a swipe across the panel is the page's */
+body.stowed:not(.wide) .stowable { visibility: hidden; }
+body.stow-sliding { transition: grid-template-columns .18s ease-out; }
+body.stow-sliding .stowable { transition: max-height .18s ease-out; }
+body.stow-sliding.stowed .stowable { transition: max-height .18s ease-out, visibility 0s linear .18s; }
+
+/* the screen leaves room for the tab at the edge of the window */
+@media (orientation: landscape), (min-width: 761px) {
+    body.stowed:not(.wide) main { padding-right: 20px; }
+}
+
+/* a phone lying: its panel has no margin of its own for the tab to stand in */
+@media (max-height: 520px) and (orientation: landscape), (max-width: 760px) and (orientation: landscape) {
+    body:not(.wide) main { padding-right: 18px; }
+    .stow-handle { margin-right: 1px; }
+}
+
+/* a phone upright: the panel is under the screen, the tab at the lower edge of the screen */
+@media (max-width: 760px) and (orientation: portrait) {
+    .stow-handle { --way: y; justify-self: center; align-self: end; width: 76px; height: 16px; margin: 0 0 1px; }
+    .stow-handle::before { inset: -5px -10px; }
+    body.stowed .stow-handle { margin-right: 0; }
+    .stow-handle svg { transform: rotate(90deg); }
+    body.stowed .stow-handle svg { transform: rotate(-90deg); }
+    body:not(.wide) main { padding-bottom: 19px; }
+    .stowable { max-height: 96px; } /* a length, so it can slide; a taller part of the page's panel says its own */
+    body.stowed:not(.wide) .stowable { max-height: 0; padding-block: 0; overflow: hidden; }
+}

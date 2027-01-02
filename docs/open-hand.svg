@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48"><title>open</title>
+<style>
+.hand { transform-origin: 24px 24px; animation: turn 2s ease-in-out infinite; }
+@keyframes turn { 0%, 20% { transform: rotate(0deg); } 45%, 80% { transform: rotate(90deg); } 100% { transform: rotate(0deg); } }
+</style>
+<g class="hand"><text x="23.48" y="33.45" font-size="30" text-anchor="middle" font-family="Segoe UI Emoji, Apple Color Emoji, Noto Color Emoji, sans-serif">👉</text></g>
+</svg>

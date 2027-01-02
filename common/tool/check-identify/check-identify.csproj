@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- `id`, what is on the inputs, against generated signals of every kind it claims to tell, and against those it must
+       not name: dotnet run -c Release, in common/tool/check-identify. The encoders are those of check-decoders.
+       No instrument and no gateway. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- fields of the line model that no signal here sets -->
+    <NoWarn>$(NoWarn);CS0649</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../AdHocScope.csproj" />
+    <Compile Include="../check-decoders/Signals.cs" Link="Signals.cs" />
+  </ItemGroup>
+</Project>

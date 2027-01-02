@@ -1,0 +1,12 @@
+[build]
+target = "thumbv7m-none-eabi"
+
+[target.thumbv7m-none-eabi]
+# `cargo run --release` makes the image and writes it through Hantek's
+# bootloader with the flasher of flasher/: hold F1 while turning the
+# device on to enter DFU mode.
+runner = ["cargo", "run", "--quiet", "--release", "--manifest-path", "tools/image/Cargo.toml", "--target", "host-tuple", "--", "flash"]
+
+[alias]
+# The image, the .dfu file and the sizes: tools/image.
+image = "run --quiet --release --manifest-path tools/image/Cargo.toml --target host-tuple --"

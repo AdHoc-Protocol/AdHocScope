@@ -1,0 +1,11 @@
+{
+  "name": "adhocscope-pages",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "latest"
+  }
+}

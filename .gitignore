@@ -1,0 +1,36 @@
+# build outputs and local files
+pages/site/
+node_modules/
+dist/
+build/
+target/
+*.o
+*.obj
+*.elf
+*.hex
+*.bin
+*.log
+
+# secrets
+*.keys
+# the address of an instrument for the AI tool: a connection line holds keys
+connect.txt
+AdHocAgent.toml
+.env
+
+# code the generator gives for the common protocol ( AdHocAgent AdHocScope.cs )
+common/protocol/AdHocScope/
+common/protocol/AdHocScope_*/
+common/protocol/AdHocScope.deployed.txt
+common/protocol/AdHocScope.[0-9]*.md
+common/typescript/protocol/
+
+# .NET
+bin/
+obj/
+
+# captures of the AI tools
+captures/
+out/
+# viewer code moved out of the build ( kept, not published )
+viewer/removed/

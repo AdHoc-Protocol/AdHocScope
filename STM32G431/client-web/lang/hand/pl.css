@@ -1,0 +1,3 @@
+/* letters the Latin hand lacks: this one draws the whole balloon */
+@font-face { font-family: "DSO Hand PL"; src: url("../../vendor/yomogi/yomogi-pl.woff") format("woff"); font-display: block; }
+.hints:lang(pl) { --hand: "DSO Hand PL", "DSO Hand"; }

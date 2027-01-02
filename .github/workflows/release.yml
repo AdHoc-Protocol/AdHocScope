@@ -1,0 +1,165 @@
+# Builds the viewer, the program ( gateway ) and the firmware of the instruments, and puts them into a release.
+#
+#   a push to main  ( every update ) builds everything and replaces the release with a new one
+#   "Run workflow"  the same, by hand
+#
+# Setup, once: the repository secret ADHOC_UUID, see .github/release/README.md.
+# The OWON VDS3102 is not built here: its firmware is made for each instrument ( VDS3102/README.md ).
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# a newer update makes the older build useless
+concurrency:
+  group: release
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  ARM_GCC: 15.2.1-1.1
+  VERSION: v1.0.${{ github.run_number }}
+
+jobs:
+  # The code of the protocols comes from the AdHoc generator, once for all builds.
+  protocol:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Install AdHocAgent
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/AdHoc-Protocol/AdHoc-protocol/main/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Generate the code
+        env:
+          ADHOC_UUID: ${{ secrets.ADHOC_UUID }}
+          GH_TOKEN: ${{ secrets.ADHOC_SECRETS_TOKEN }}    # optional: to keep ADHOC_UUID current
+        run: bash .github/release/generate.sh generated
+      - uses: actions/upload-artifact@v4
+        with:
+          name: protocol
+          path: generated
+          retention-days: 1
+
+  # The web page of the viewer and the program ( gateway ) for Windows, Linux and macOS.
+  apps:
+    needs: protocol
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: protocol
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: bash .github/release/apps.sh "$RUNNER_TEMP/apps"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apps
+          path: ${{ runner.temp }}/apps
+
+  # The firmware that is given out.
+  firmware:
+    needs: protocol
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        instrument: [DSO-510, 5012H, DSO150, STM32F103, STM32G431, STM32G474]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: protocol
+      - uses: ./.github/release/tools
+        with:
+          arm-gcc: ${{ env.ARM_GCC }}
+      - run: bash .github/release/build.sh ${{ matrix.instrument }} "$RUNNER_TEMP/${{ matrix.instrument }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.instrument }}
+          path: ${{ runner.temp }}/${{ matrix.instrument }}
+
+  # These are built to see that they build, and their binaries are not given out: the firmware they are based on is
+  # under the GPL, and the AdHoc runtime library linked into them has a license that the GPL does not go with
+  # ( see "Licenses and credits" of their READMEs ). To give one out, move it to the matrix above once its licenses
+  # allow that.
+  check:
+    needs: protocol
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        instrument: [DSO-TC3, FNIRSI-1013D, FNIRSI-2C23T, FNIRSI-2C53T, Hantek-2xx2, ZT703S]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: protocol
+      - uses: ./.github/release/tools
+        with:
+          arm-gcc: ${{ env.ARM_GCC }}
+      - run: bash .github/release/build.sh ${{ matrix.instrument }} "$RUNNER_TEMP/${{ matrix.instrument }}"
+
+  release:
+    if: github.ref == 'refs/heads/main'
+    needs: [apps, firmware]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: firmware-*
+          path: firmware
+      - uses: actions/download-artifact@v4
+        with:
+          name: apps
+          path: release            # packed already: the archives keep the permission to run
+      - name: Pack
+        run: |
+          cd firmware
+          for d in firmware-*; do
+              name=${d#firmware-}
+              mv "$d" "$name"
+              zip -qr "../release/$name-$VERSION.zip" "$name"
+          done
+          cd ../release
+          sha256sum *.zip *.tar.gz > SHA256SUMS
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          at="https://github.com/$GITHUB_REPOSITORY/blob/$VERSION"
+          {
+              echo "The viewer ( one web page ), the program with the gateway ( Windows, Linux, macOS ) and ready firmware, one archive per instrument. [What to do with these files]($at/README.md#download-and-run)."
+              echo
+              echo "Read the README of your instrument before you write firmware: it says how to install it and how to go back. You change your instrument at your own risk."
+              echo
+              echo "The firmware for the 5012H and the STM32 boards carries the test USB identifiers of pid.codes ( 1209:000x )."
+              echo
+              echo "No ready files for these instruments. Download the sources and build, the steps are in each folder:"
+              echo
+              for name in DSO-TC3 FNIRSI-1013D FNIRSI-2C23T FNIRSI-2C53T Hantek-2xx2 ZT703S; do
+                  echo "- [$name]($at/$name/README.md#build-and-install)"
+              done
+              echo
+              echo "\"Source code\" below holds all of them; the setup script of a folder takes the original project by itself. The firmware of the OWON VDS3102 comes from [its own site]($at/VDS3102/README.md#build-and-install)."
+          } > notes.md
+          # one release at a time: an older one, and its tag, would keep an old commit alive
+          for old in $(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName'); do
+              gh release delete "$old" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          done
+          gh release create "$VERSION" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "AdHocScope $VERSION" --notes-file notes.md

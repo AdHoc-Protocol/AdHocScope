@@ -1,0 +1,298 @@
+> identify file=square.csv
+ch1: a square wave 1kHz, duty 50.0 %, levels 0mV..3.30V
+  next: m ch1; ji ch1; st ch1
+> identify file=pwm.csv
+ch1: PWM 5kHz, duty 20.0 %, levels 0mV..5.00V
+  next: m ch1; ji ch1; m ch1/duty
+> identify file=sine.csv
+ch1: a sine 1.234kHz, 2.01V pp around 1.65V ( 0.64V..2.65V )
+  next: qa ch1; m ch1; f ch1
+> identify file=ring.csv
+ch1: a square wave 50kHz, duty 50.0 %, levels 4mV..3.30V
+  next: m ch1; ji ch1; st ch1
+> identify file=rc.csv
+ch1: 4 changes of level, 47mV..3.25V
+  next: st ch1; wv ch1
+> identify file=rail.csv
+ch1: a supply or a steady level 3.29V with 0.70V pp of ripple or noise ( 59mV rms )
+  next: ra ch1; f ch1
+> identify file=startup.csv
+ch1: a single change of level, 13mV..4.97V
+  next: st ch1
+> identify file=step.csv
+ch1: a single change of level, 0mV..3.30V
+  next: st ch1
+> identify file=dc.csv
+ch1: a steady level 5.02V, ripple and noise 40mV pp
+  next: ra ch1; lv ch1
+> identify file=flat.csv
+ch1: nothing: flat at 0mV ( noise 13mV pp ) - no signal, the probe not connected, or the line held low
+  next: m ch1; take a capture while the thing sends
+> identify file=noise.csv
+ch1: noise: 0.10V rms, 0.74V pp around -1mV, no period
+  next: f ch1; lv ch1; a shorter span or an edge trigger may show what it hides
+> identify file=noisysquare.csv
+ch1: a square wave 1kHz, duty 50.1 %, levels -5mV..3.30V
+  next: m ch1; ji ch1; st ch1
+> identify file=pwmsine.csv
+ch1: PWM 10kHz, duty changing 10.0..90.1 %, levels 0mV..3.30V
+  next: m ch1; ji ch1; m ch1/duty
+> identify file=jitter.csv
+ch1: a square wave 99.54kHz, duty 49.8 %, levels 1mV..3.30V
+  next: m ch1; ji ch1; st ch1
+> identify file=delay.csv
+d0: a square wave 100kHz, duty 50.0 %, levels 0mV..3.30V
+  next: m d0; ji d0; st d0
+d1: a square wave 100kHz, duty 50.6 %, levels 0mV..3.30V
+  next: m d1; ji d1; st d1
+still lines: d2=0 d3=0 d4=0 d5=0 d6=0 d7=0
+> identify file=deadtime.csv
+d0: a square wave 100kHz, duty 48.0 %, levels 0mV..3.30V
+  next: m d0; ji d0; st d0
+d1: a square wave 100kHz, duty 48.0 %, levels 0mV..3.30V
+  next: m d1; ji d1; st d1
+still lines: d2=0 d3=0 d4=0 d5=0 d6=0 d7=0
+> identify file=phase.csv
+ch1: a sine 1kHz, 4.00V pp around 0mV ( -2.00V..2.00V )
+  next: qa ch1; m ch1; f ch1
+ch2: a sine 1kHz, 2.00V pp around 0.50V ( -0.50V..1.50V )
+  next: qa ch2; m ch2; f ch2
+> identify file=eye.csv
+ch1: UART 115.2kBd 8N1: 44 bytes, 0 errors, "The eye of a serial line...", levels 27mV..3.27V
+  next: ua ch1; ck ua ch1; ey ch1
+> identify file=uart.csv
+d0: UART 9.6kBd 8N1: 15 bytes, 0 errors, "Hello, world!..", levels 0mV..3.30V
+  next: ua d0; ck ua d0; ey d0
+still lines: d1=0 d2=0 d3=0 d4=0 d5=0 d6=0 d7=0
+> identify file=sbus.csv
+d0: UART 100kBd 8E1 inverted: 75 bytes, 0 errors, ".....j..nH....d.....W..~...", levels 0mV..3.30V
+  next: sb d0; ck ua d0; ey d0
+still lines: d1=0 d2=0 d3=0 d4=0 d5=0 d6=0 d7=0
+> identify file=i2c.csv
+d0: I2C, this line is SCL and d1 is SDA: 2 messages, addresses 0x50, levels 0mV..3.30V
+  next: i2 scl=d0 sda=d1; ck i2 scl=d0 sda=d1
+d1: I2C, this line is SDA and d0 is SCL: 2 messages, addresses 0x50, levels 0mV..3.30V
+  next: i2 scl=d0 sda=d1; ck i2 scl=d0 sda=d1
+still lines: d2=0 d3=0 d4=0 d5=0 d6=0 d7=0
+> identify file=ir.csv
+ch1: infrared, NEC: address 04 command 08, levels 0mV..3.30V
+  next: ir ch1; pu ch1
+> identify file=ws2812.csv
+d0: WS2812 data ( 73 bits, one each 1.25us ), levels 0mV..3.30V
+  next: ws d0; ji d0
+still lines: d1=0 d2=0 d3=0 d4=0 d5=0 d6=0 d7=0
+> identify file=onewire.csv
+d0: 1-wire ( reset pulses and time slots ), levels 0mV..3.30V
+  next: ow d0; pu d0
+still lines: d1=0 d2=0 d3=0 d4=0 d5=0 d6=0 d7=0
+> identify file=dshot.csv
+d0: DShot ( 16 bit frames, 600kbit/s ), levels 0mV..3.30V
+  next: ds d0; ji d0
+still lines: d1=0 d2=0 d3=0 d4=0 d5=0 d6=0 d7=0
+> identify file=servo.csv
+ch1: servo pulses 1.51ms at 50Hz ( a PWM of that frequency and width is the same thing ), levels 0mV..3.30V
+  next: sv ch1; ji ch1
+> identify file=spi.csv
+d0: a clock in bursts of 8 pulses at 500kHz ( SPI or a like bus ), rests low, levels 0mV..3.30V
+  next: sp clk=d0 mosi=<the data line>; ck sp clk=d0 mosi=<the data line>; pu d0
+d1: a pulse train without one beat: 108 edges, shortest pulse 2us, longest 16us, rests low, levels 0mV..3.30V
+  next: pu d1; bi d1 code=nrz; fd d1 'gap>8us'
+still lines: d2=0 d3=0 d4=0 d5=0 d6=0 d7=0
+> identify file=random.csv
+d0: a pulse train without one beat: 200 edges, shortest pulse 4us, longest 50us, rests low, levels 0mV..3.30V
+  next: pu d0; bi d0 code=nrz; fd d0 'gap>25us'
+still lines: d1=0 d2=0 d3=0 d4=0 d5=0 d6=0 d7=0
+> identify file=pam4.csv
+ch1: 4 levels it dwells at, 0mV 1.10V 2.20V 3.30V
+  next: lv ch1; st ch1; pu ch1
+> identify file=triangle.csv
+ch1: a triangle 500Hz, 1.00V pp around 1.50V ( 1.00V..2.00V )
+  next: m ch1; f ch1
+> identify file=saw.csv
+ch1: a sawtooth 500Hz, 2.98V pp around 1.49V ( 0mV..2.98V )
+  next: m ch1; f ch1
+> step ch1 file=ring.csv
+ch1: 0mV <-> 3.30V ( swing 3.30V ), 3 rising and 3 falling edges, noise on the levels 0mV rms
+rise 10-90 %: 187.8ns ( 3 edges, 187.8ns..187.8ns )
+fall 90-10 %: 187.8ns ( 3 edges, 187.8ns..187.8ns )
+overshoot ( after rising ): 52.7 % of the swing ( worst 52.7 % )
+undershoot ( after falling ): 52.7 % of the swing ( worst 52.7 % )
+ringing 1MHz, damping ratio 0.20 ( 7 half waves )
+settling to +-2.0 % of the swing: 2.88us after the middle of the edge ( worst 2.88us )
+WARNING: 53 % of the swing beyond the level: with a long ground clip of the probe this shows too; if it stays with a short one, a series resistor at the driver [t=2.48us]
+next: tf ch1; wv ch1 from= to=; ck ch1
+> step ch1 file=rc.csv
+ch1: 2mV <-> 3.30V ( swing 3.30V ), 2 rising and 2 falling edges, noise on the levels 2mV rms
+rise 10-90 %: 4.39us ( 2 edges, 4.39us..4.39us )
+fall 90-10 %: 4.382us ( 2 edges, 4.382us..4.382us )
+overshoot ( after rising ): none above the noise
+undershoot ( after falling ): none above the noise
+settling to +-2.0 % of the swing: 6.411us after the middle of the edge ( worst 6.412us )
+exponential edge ( RC-like ): tau=1.998us, corner 79.66kHz ( fit 1.0000 )
+next: wv ch1 from= to=; ck ch1
+> step ch1 file=step.csv
+ch1: 0mV <-> 3.30V ( swing 3.30V ), 1 rising and 0 falling edges, noise on the levels 0mV rms
+rise 10-90 %: 1.6us
+overshoot ( after rising ): none above the noise
+settling to +-2.0 % of the swing: 960ns after the middle of the edge
+WARNING: an edge takes under 3 samples ( 1us each ): it is faster than this rate shows, raise rate=
+next: wv ch1 from= to=; ck ch1
+> rail ch1 nominal=3.3 file=rail.csv
+ch1: mean 3.293V ( median 3.300V ), min 2.897V, max 3.601V
+ripple: 45mV pp, 14mV rms, 100kHz ( without the dips and spikes )
+dips: 2, spikes: 1 ( beyond 3.224V .. 3.376V ):
+  t=200us dip to 2.897V for 10us
+  t=500us spike to 3.601V for 2us
+  t=700us dip to 2.898V for 10us
+ok: the mean is -0.2 % off 3.300V, within +-5 %
+PROBLEM: it falls to 2.897V, under 3.135V
+PROBLEM: it rises to 3.601V, over 3.465V
+next: f ch1/dc; fd ch1 'v<3.224'; tr rec= for a long record
+> rail ch1 file=startup.csv
+ch1: mean 4.999V ( median 4.999V ), min 4.985V, max 5.006V, after the start-up
+ripple: 21mV pp, 3mV rms, no steady frequency ( spec shows its lines )
+start-up: from 10 % of the level to within 5 % in 1.44ms ( 10-90 % 1.1ms ), begins at t=1.06ms, overshoot 0.0 %
+no dip or spike ( nothing beyond 4.975V .. 5.022V )
+nominal= judges it against a voltage ( tol= percent )
+next: f ch1/dc; fd ch1 'v<4.975'; tr rec= for a long record
+> rail ch1 file=dc.csv
+ch1: mean 5.020V ( median 5.020V ), min 5.000V, max 5.040V
+ripple: 40mV pp, 11mV rms, 100.2Hz
+no dip or spike ( nothing beyond 4.964V .. 5.076V )
+nominal= judges it against a voltage ( tol= percent )
+next: f ch1/dc; fd ch1 'v<4.964'; tr rec= for a long record
+> jitter ch1 file=jitter.csv
+ch1: 99.4956kHz, one sample is 20ns
+period: mean 10.0507us, min 9.92365us, max 10.1969us, rms 63.3ns, pp 273ns ( 60 )
+high:   mean 5.0012us, min 4.80601us, max 5.10477us, rms 60.1ns, pp 299ns ( 60 )
+low:    mean 5.0495us, min 4.91347us, max 5.18863us, rms 64.4ns, pp 275ns ( 60 )
+cycle to cycle: rms 101ns, largest 235ns
+drift: the period changes by +94.4ns over the capture ( 9393 ppm, a straight line through all )
+against a steady clock of 99.5102kHz the rising edges are off 237ns rms, 841ns pp
+periods:
+   9.92365us      2 ######
+   9.95098us      4 ############
+   9.97831us     10 ###############################
+   10.0056us      7 ######################
+    10.033us     13 ########################################
+   10.0603us     10 ###############################
+   10.0876us      4 ############
+    10.115us      5 ###############
+   10.1423us      1 ###
+   10.1696us      4 ############
+next: m ch1/period; m ch1/duty; od ch1
+> timing d0 d1 file=delay.csv
+delay from each edge of d0 to the next of d1 ( one sample is 10ns ):
+  d0 rise -> d1 rise: min 70ns, median 70ns, max 70ns, rms 0s ( 5 )
+  d0 rise -> d1 fall: min 5.13us, median 5.13us, max 5.13us, rms 0s ( 4, 1 without an answer )
+  d0 fall -> d1 rise: min 5.07us, median 5.07us, max 5.07us, rms 0s ( 5 )
+  d0 fall -> d1 fall: min 130ns, median 130ns, max 130ns, rms 0s ( 5 )
+both high ( overlap ): 4 times, min 4.93us, median 4.93us, max 4.93us, 39.44 % of the record
+both low ( dead time of a pair that works in turn ): 5 times, min 4.87us, median 4.87us, max 4.87us, 48.70 % of the record
+next: tm d0 d1 edges=rise,fall for one pair with its histogram; dy d0 d1
+> timing d0 d1 edges=rise file=delay.csv
+delay from each edge of d0 to the next of d1 ( one sample is 10ns ):
+  d0 rise -> d1 rise: min 70ns, median 70ns, max 70ns, rms 0s ( 5 )
+  all 5 are 70ns
+next: dy d0 d1; ji d0
+> timing d0 d1 file=deadtime.csv
+delay from each edge of d0 to the next of d1 ( one sample is 10ns ):
+  d0 rise -> d1 rise: min 5us, median 5us, max 5us, rms 0s ( 5 )
+  d0 rise -> d1 fall: min 9.8us, median 9.8us, max 9.8us, rms 0s ( 4, 1 without an answer )
+  d0 fall -> d1 rise: min 200ns, median 200ns, max 200ns, rms 0s ( 5 )
+  d0 fall -> d1 fall: min 5us, median 5us, max 5us, rms 0s ( 4, 1 without an answer )
+both high ( overlap ): never
+both low ( dead time of a pair that works in turn ): 9 times, min 200ns, median 200ns, max 200ns, 3.60 % of the record
+next: tm d0 d1 edges=rise,fall for one pair with its histogram; dy d0 d1
+> phase ch1 ch2 file=phase.csv
+ch2 against ch1 at 1kHz ( the fundamental of each, over 11 periods )
+amplitude: ch1 2.00V, ch2 1.00V; gain 0.500 = -6.02 dB
+phase: -45.0 deg: ch2 lags ch1 by 45.0 deg = 125us
+next: tf ch1; sw for the response over frequencies
+> eye ch1 file=eye.csv
+ch1: eye of 450 bits, bit time 8.6844us = 115.15kBd ( 115.2kBd, -0.04 % off ), 17.4 samples a bit
+levels in the middle of the bits: one 3.28V ( rms 19mV ), zero 14mV ( rms 19mV ), Q 86.1
+eye height 3.16V ( 97 % of the swing ), eye width 7.954us ( 92 % of a bit )
+jitter at the crossing: rms 142ns, pp 730ns; pulses of the active level ( low ) are 6.2ns shorter than whole bits
+2 bit times a picture, the bit in the middle; top 3.33V, bottom -29mV; the darker, the more often:
+  |%%%%%%%%%%%%%#***********#%%%%%%%%%%%%%%%%%%%############%%%%%%%|
+  |             %       %%%%#                 :+*=     +#%%%#=     |
+  |                   %%                       .**:  +##+          |
+  |              %   %                          =*=.*#+            |
+  |                 %                            +**#=             |
+  |               %%                             -##=              |
+  |               %%                             :##-              |
+  |                 %                           .***#=             |
+  |              %   %                          -*=.*#+            |
+  |                   %%                       :**:  +##+          |
+  |             %       %%%%#                  **=     +#%%##=     |
+  |@@@@@@@@@@@@@############%@@@@@@@@@@@@@@@@@@%%###########%%%%%%%|
+ok: the eye is open
+next: st ch1; ua ch1; ck ch1
+> eye d0 file=uart.csv
+d0: eye of 150 bits, bit time 104.38us = 9.5805kBd ( 9.6kBd, -0.20 % off ), 10.4 samples a bit
+levels in the middle of the bits: one 3.30V ( rms 0mV ), zero 0mV ( rms 0mV )
+eye height 3.30V ( 100 % of the swing ), eye width 88.76us ( 85 % of a bit )
+jitter at the crossing: rms 4.59us, pp 15.6us; pulses of the active level ( low ) are 784ns longer than whole bits
+2 bit times a picture, the bit in the middle; top 3.30V, bottom 0mV; the darker, the more often:
+  |%%%%%%%%%%%%%%%**%%%%%%%%%%%%%%%%%%%%%%%%%%%%%####%%%%%%%%%%%%%%|
+  |                                            .*..+=.             |
+  |                                               *                |
+  |                                            - .  -+             |
+  |               ##                             -- .:             |
+  |                                             :* ++              |
+  |                                             -+ ++              |
+  |               ##                             --                |
+  |                                            . . .-+             |
+  |                                               *                |
+  |                                            .+--++              |
+  |@@@@@@@@@@@@@@@##@@@@@@@@@@@@@@@@@@@@@@@@@@@%%%%%%%%%%%%%%%%%%%%|
+ok: the eye is open
+next: st d0; ua d0; ck d0
+> quality ch1 file=sine.csv
+ch1: 1.23452kHz, amplitude 1.000V around 1.650V; 8192 samples, 101.1 periods, bins of 12.2Hz
+SNR 56.9 dB, SINAD 39.5 dB, THD -39.6 dB = 1.05 %, SFDR 40.0 dB
+effective bits 6.26 of this amplitude; noise 1.0mV rms
+harmonics: h2=-40.0dB h3=-49.9dB h4=-80.7dB h5=-86.7dB h6=-82.6dB h7=-84.6dB h8=-84.8dB h9=-84.5dB
+strongest spur: 2.469kHz, -40.0 dB ( harmonic 2 )
+next: f ch1; tf ch1; cm <kept capture> to compare with a known good one
+> levels ch1 file=pam4.csv
+ch1: -65mV..3.37V, 4 levels it dwells at
+     -0.3mV   25.8 % of the time
+     1.100V   22.8 % of the time
+     2.200V   26.0 % of the time
+     3.299V   25.5 % of the time
+on the way between them: 0.0 %
+logic: low -0.3mV, high 3.299V, swing 3.300V: 3.3V logic
+read with certainty by inputs of: 3.3V CMOS / LVTTL, 5V TTL; too high for the pins of 1.8V CMOS, 2.5V CMOS ( unless they are 5V tolerant )
+4 levels: a multi level code, or a line that floats or is driven from two sides
+next: id ch1; st ch1; ck ch1
+> levels ch1 file=square.csv
+ch1: -16mV..3.32V, 2 levels it dwells at
+      0.1mV   50.0 % of the time
+     3.300V   50.0 % of the time
+on the way between them: 0.0 %
+logic: low 0.1mV, high 3.300V, swing 3.300V: 3.3V logic
+read with certainty by inputs of: 3.3V CMOS / LVTTL, 5V TTL; too high for the pins of 1.8V CMOS, 2.5V CMOS ( unless they are 5V tolerant )
+next: id ch1; st ch1; ck ch1
+> levels ch1 file=pwm.csv
+ch1: -17mV..5.01V, 2 levels it dwells at
+      0.1mV   79.9 % of the time
+     5.000V   20.1 % of the time
+on the way between them: 0.0 %
+logic: low 0.1mV, high 5.000V, swing 5.000V: 5V logic
+read with certainty by inputs of: 5V TTL, 5V CMOS; too high for the pins of 1.8V CMOS, 2.5V CMOS, 3.3V CMOS / LVTTL ( unless they are 5V tolerant )
+next: id ch1; st ch1; ck ch1
+> levels ch1 file=sine.csv
+ch1: 0.64V..2.65V, 2 levels it dwells at
+     0.688V   17.1 % of the time
+     2.596V   17.3 % of the time
+on the way between them: 65.7 %
+most of the time it is between levels: an analog waveform, no logic family is told of it
+next: id ch1; m ch1
+> levels ch1 file=noise.csv
+ch1: -0.34V..0.40V, 1 level it dwells at
+     15.1mV   27.7 % of the time
+on the way between them: 72.3 %
+no two levels: this is not logic
+next: id ch1; m ch1

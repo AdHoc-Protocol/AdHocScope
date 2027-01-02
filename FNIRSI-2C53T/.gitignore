@@ -1,0 +1,12 @@
+# FNIRSI's firmware and the bitstream taken out of it are not ours to redistribute
+/firmware/src/drivers/fpga_stock_bitstream.h
+APP_*.bin
+
+# Builds
+build/
+dist/
+node_modules/
+
+# Keys of the gateway's clients and what it writes
+*.keys
+pages.bin

@@ -1,0 +1,48 @@
+<Project>
+  <!-- The library of an instrument: its own files, the common ones of this folder and the generated code of its
+       protocol ( $(AdHocCode): the folder of the generated C# code of the host ). -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <OptimizationPreference>Speed</OptimizationPreference>
+    <TieredPGO>true</TieredPGO>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- one place for the build, so that the command line starts at once: dotnet out/bp.dll -->
+    <OutputPath>$(MSBuildProjectDirectory)/out/</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <Optimize>true</Optimize>
+    <!-- warnings of the generated code -->
+    <NoWarn>$(NoWarn);CS0108;CS0168;CS0219;CS0675;CS8600;CS8601;CS8602;CS8603;CS8604;CS8618;CS8619;CS8625;CS8714;CS8765;CS8767;CS8892;CS8981</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="*.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)*.cs" LinkBase="common" />
+    <Compile Include="$(AdHocCode)gen/**/*.cs;$(AdHocCode)lib/**/*.cs" LinkBase="protocol" />
+    <!-- the manual of the instrument goes inside the tool: help prints it -->
+    <EmbeddedResource Include="$(MSBuildProjectDirectory)/../../ai/COMMANDS.md" LogicalName="COMMANDS.md" Condition="Exists('$(MSBuildProjectDirectory)/../../ai/COMMANDS.md')" />
+    <!-- the manual of the analysis commands, the same for every instrument: help analysis prints it -->
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)ANALYSIS.md" LogicalName="ANALYSIS.md" />
+    <!-- the manual of the work through a gateway, the same for every instrument: help gateway prints it -->
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)GATEWAY.md" LogicalName="GATEWAY.md" />
+    <!-- diagnosing a board and working with recordings, with worked examples: help diagnosis, help scenarios -->
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)DIAGNOSIS.md" LogicalName="DIAGNOSIS.md" />
+    <!-- the method of a repair with the person at the probes: help repair, help car -->
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)REPAIR.md" LogicalName="REPAIR.md" />
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)CAR.md" LogicalName="CAR.md" />
+    <!-- how to advise the person: method by goal, probe mistakes, safety: help advise -->
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)ADVISE.md" LogicalName="ADVISE.md" />
+    <!-- every command in full: help <command> -->
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)REFERENCE.md" LogicalName="REFERENCE.md" />
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)../scenarios/README.md" LogicalName="SCENARIOS.md" />
+    <!-- the native library of Noise the runtime is built on -->
+    <PackageReference Include="AdHoc.Crypto" Version="0.1.*" />
+  </ItemGroup>
+  <Target Name="ProtocolCode" BeforeTargets="CoreCompile" Condition="!Exists('$(AdHocCode)gen')">
+    <Error Text="The code of the protocol is not here yet: run AdHocAgent AdHocScope.cs in common/protocol." />
+  </Target>
+  <Target Name="AdHocCrypto" BeforeTargets="CollectPackageReferences" Condition="!Exists('$(MSBuildThisFileDirectory)obj/adhoc-crypto/AdHoc.Crypto.0.1.nupkg')">
+    <DownloadFile SourceUrl="https://github.com/AdHoc-Protocol/adhoc-crypto/releases/latest/download/AdHoc.Crypto.nupkg" DestinationFolder="$(MSBuildThisFileDirectory)obj/adhoc-crypto" DestinationFileName="AdHoc.Crypto.0.1.nupkg" />
+  </Target>
+</Project>

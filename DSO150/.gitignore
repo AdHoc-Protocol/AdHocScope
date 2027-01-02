@@ -1,0 +1,13 @@
+# made by the generator from protocol/AdHocDSO150.cs
+/protocol/AdHocDSO150/
+/protocol/AdHocDSO150.deployed.txt
+# the generated code of the C# client; our code inside it is in protocol/regions
+/sdk/csharp/protocol/
+# build output
+/firmware/build*/
+/sim/build*/
+# secrets
+AdHocAgent.toml
+*.keys
+# the compiled console of client/ and test/
+/build/

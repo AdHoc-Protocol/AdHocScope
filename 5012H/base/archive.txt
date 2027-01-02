@@ -1,0 +1,2 @@
+# https://github.com/ataradov/open-5012h, commit bade3db049be36d5c4568b38cb71bbb4a99541f1
+https://github.com/ataradov/open-5012h/archive/bade3db049be36d5c4568b38cb71bbb4a99541f1.tar.gz

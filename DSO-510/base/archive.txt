@@ -1,0 +1,2 @@
+# https://github.com/jRossel0310/FNIRSIDSO510-Firmware, commit 7fccb303e37f990ffef4888f9dc6dbfa55d68431
+https://github.com/jRossel0310/FNIRSIDSO510-Firmware/archive/7fccb303e37f990ffef4888f9dc6dbfa55d68431.tar.gz

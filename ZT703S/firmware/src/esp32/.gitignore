@@ -1,0 +1,7 @@
+sdkconfig
+sdkconfig.old
+sdkconfig.esp32c3-*
+sdkconfig.esp32s3-*
+sdkconfig.esp32c6-*
+managed_components/
+dependencies.lock

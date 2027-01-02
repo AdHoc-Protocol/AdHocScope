@@ -1,0 +1,18 @@
+# The generated code is not kept here: get-sdk brings it. Our code inside it is in protocol/regions.
+/firmware/protocol/
+/test/protocol/
+/sdk/*/protocol/
+
+# What a generation leaves beside the description
+/protocol/AdHocDSOTC3/
+/protocol/AdHocDSOTC3_*/
+/protocol/AdHocDSOTC3.deployed.txt
+/protocol/AdHocDSOTC3.*.md
+
+# Builds
+build/
+dist/
+node_modules/
+
+# Keys of the gateway's clients
+*.keys

@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The one tool for the data files of every instrument: the common core ( ../csharp ) with the C# code of the viewer
+       host of ../protocol/AdHocScope.cs. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>adhocscope</AssemblyName>
+    <RootNamespace>AdHocScope.Files</RootNamespace>
+    <!-- where the generator puts the C# code of the viewer; -p:AdHocCode=<folder>/ for another place -->
+    <AdHocCode Condition="'$(AdHocCode)' == ''">$(MSBuildProjectDirectory)/../protocol/AdHocScope/InCS/Viewer/</AdHocCode>
+  </PropertyGroup>
+  <Import Project="../csharp/AdHocScope.props" />
+  <!-- out/ holds the program that runs; a script that refers to this project builds beside it, not over it -->
+  <PropertyGroup Condition="'$(Configuration)' != 'Release'">
+    <OutputPath>$(MSBuildProjectDirectory)/bin/$(Configuration)/</OutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="README.md" LogicalName="COMMANDS.md" />
+    <!-- the page of a repair job, /j of the gateway -->
+    <EmbeddedResource Include="job.html" LogicalName="job.html" />
+  </ItemGroup>
+  <!-- api tells a script where the code of the protocol was taken from -->
+  <ItemGroup>
+    <AssemblyMetadata Include="AdHocCode" Value="$([System.IO.Path]::GetFullPath('$(AdHocCode)'))" />
+    <!-- and where the tool was built from: a program copied elsewhere still names the project a script refers to -->
+    <AssemblyMetadata Include="SourceDir" Value="$(MSBuildProjectDirectory)" />
+  </ItemGroup>
+</Project>

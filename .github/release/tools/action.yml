@@ -1,0 +1,26 @@
+name: firmware tools
+description: The compilers that the firmware builds of this repository use
+inputs:
+  arm-gcc:
+    description: Version of the xPack Arm GNU toolchain
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Packages
+      shell: bash
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q --no-install-recommends clang llvm gcc-mingw-w64-x86-64
+    - name: Arm GNU toolchain
+      shell: bash
+      run: |
+        v=${{ inputs.arm-gcc }}
+        curl -fsSL "https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/download/v$v/xpack-arm-none-eabi-gcc-$v-linux-x64.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+        echo "$RUNNER_TEMP/xpack-arm-none-eabi-gcc-$v/bin" >> "$GITHUB_PATH"
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 26
+    - name: Rust ( the Hantek )
+      shell: bash
+      run: rustup --version

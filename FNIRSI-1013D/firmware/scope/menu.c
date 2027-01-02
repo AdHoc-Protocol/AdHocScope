@@ -1,0 +1,7952 @@
+//----------------------------------------------------------------------------------------------------------------------------------
+#include "types.h"
+#include "menu.h"
+#include "test.h"
+#include "scope_functions.h"
+#include "statemachine.h"
+#include "touchpanel.h"
+#include "timer.h"
+#include "fpga_control.h"
+#include "acal_live.h"
+#include "spi_control.h"
+#include "sd_card_interface.h"  //only diagnostic menu?
+#include "display_lib.h"
+#include "ff.h"
+#include "DS3231.h"
+
+#include "usb_interface.h"
+#include "cdc_class.h"
+#include "PC_interface.h"
+#include "pc_hooks.h"
+#include "variables.h"
+#include "generator.h"
+
+#include "sin_cos_math.h"
+#include "spec_fmt.h"
+#include "ui_fmt.h"
+#include "ui_menu.h"
+#include "ui_settings.h"
+#include "ui_ctrl.h"
+#include "ui_meas.h"
+#include "bode_ui.h"
+#include "bode_view.h"
+#include "bode_ui.h"
+#include "spectrum.h"
+#include "ctrl_page.h"
+#include "ui_diag_view.h"
+#include "tb_view.h"
+#include "slider_ov_draw.h"
+#include "acq_view.h"
+#include "trig_ui.h"
+#include "disp_rate.h"
+
+#include <string.h>
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_setup_display_lib(void)
+{
+  display_set_bg_color(BLACK_COLOR);
+  display_set_screen_buffer((uint16 *)maindisplaybuffer);
+  display_set_dimensions(SCREEN_WIDTH, SCREEN_HEIGHT);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_setup_main_screen(void)
+{
+  //Prepare the screen in a working buffer
+//  display_set_screen_buffer(displaybuffer1);
+
+  //Setup for clearing top and right menu bars
+  display_set_fg_color(BLACK_COLOR);
+
+  //Top bar for the main, channel and trigger menu and information
+  display_fill_rect(0, 0, 730, 48);
+  PC_TOPBAR_DRAWN();
+
+  //Right bar for control buttons
+  display_fill_rect(730, 0, 70, 480);
+
+  //Setup the menu bar on the right side
+  scope_setup_right_control_menu();
+
+  //Check if normal or wave view mode
+  if(scopesettings.waveviewmode)
+  {
+    //Wave view mode so show return button
+    scope_main_return_button(0);
+  }    
+  else
+  {
+    //Normal mode so show menu button
+    scope_menu_button(0);
+  }
+
+  //Show the user if the acquisition is running or stopped
+  scope_run_stop_text();
+
+  //Display the channel menu select buttons and their settings
+  scope_channel_settings(&scopesettings.channel1, 0);
+  scope_channel_settings(&scopesettings.channel2, 0);
+
+  //Display the current time per div setting
+  scope_acqusition_settings(0);
+
+  //Show the user selected move speed
+  scope_move_speed(0);
+  
+  //The sun: yellow at 100 % screen brightness (fw 0.2.68)
+  scope_maxlight_item(0);
+
+  //Display the trigger menu select button and the settings
+  scope_trigger_settings(0);
+  
+  //Display the generator menu and the settings
+  scope_generator_settings(0);
+
+  //Show the battery charge level and charging indicator
+  scope_battery_status();
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_setup_view_screen(void)
+{
+  //fw 0.2.66: the Bode plot ends first, so the viewer saves (and later restores) the user's settings, not the sweep's
+  PC_VIEW_OPENING();
+
+  //Switch to view mode so disallow saving of settings on power down
+  viewactive = VIEW_ACTIVE;
+
+  //Set scope run state to running to have it sample fresh data on exit
+  scopesettings.runstate = 1;//ok
+
+  //Only needed for waveform view. Picture viewing does not change the scope settings
+  if(viewtype == VIEW_TYPE_WAVEFORM)
+  {
+    //Save the current settings
+    scope_save_setup(&savedscopesettings1);
+  }
+  
+  //Initialize the view mode variables
+  //Used for indicating if select all or select button is active
+  viewselectmode = 0;
+
+  //Start at first page
+  viewpage = 0;
+
+  //Clear the item selected flags
+  memset(viewitemselected, VIEW_ITEM_NOT_SELECTED, VIEW_ITEMS_PER_PAGE);
+
+  //Set storage buffer for screen capture under selected signs and messages
+  display_set_destination_buffer(displaybuffer2);
+  display_set_source_buffer(displaybuffer2);
+
+  //Display the file actions menu on the right side of the screen
+  scope_setup_right_file_menu();
+
+  //Load the thumbnail file for the current view type
+  if(scope_load_thumbnail_file() != 0)
+  {
+    //Restore the main screen
+    scope_setup_main_screen();
+    
+    //Loading the thumbnail file failed so no sense in going on
+    return;
+  }
+
+  //Display the available thumbnails for the current view type
+  scope_initialize_and_display_thumbnails();
+
+  //Handle touch for this part of the user interface
+  handle_view_mode_touch();
+
+  //This is only needed when an actual waveform has been viewed, but that needs an extra flag
+  //Only needed for waveform view. Picture viewing does not change the scope settings
+  if(viewtype == VIEW_TYPE_WAVEFORM)
+  {
+    //Restore the current settings
+    scope_restore_setup(&savedscopesettings1);
+
+    //Make sure view mode is normal
+    scopesettings.waveviewmode = 0;
+
+    //And resume with auto trigger mode
+    //scopesettings.triggermode = 0;
+
+    //Need to restore the original scope data and fpga settings
+
+    //Is also part of startup, so could be done with a function
+    //Set the volts per div for each channel based on the loaded scope settings
+    fpga_set_channel_voltperdiv(&scopesettings.channel1);
+    fpga_set_channel_voltperdiv(&scopesettings.channel2);
+
+    //These are not done in the original code
+    //Set the channels AC or DC coupling based on the loaded scope settings
+    fpga_set_channel_coupling(&scopesettings.channel1);
+    fpga_set_channel_coupling(&scopesettings.channel2);
+
+    //Setup the trigger system in the FPGA based on the loaded scope settings
+    fpga_set_sample_rate(scopesettings.samplerate);
+    fpga_set_trigger_channel();
+    fpga_set_trigger_edge();
+    fpga_set_trigger_level();
+    fpga_set_trigger_mode();
+
+    //Set channel screen offsets
+    fpga_set_channel_offset(&scopesettings.channel1);
+    fpga_set_channel_offset(&scopesettings.channel2);
+  }
+
+  //Reset the screen to the normal scope screen
+  scope_setup_main_screen();
+  
+  //Display the trace data
+  scope_display_trace_data();   //add for single mode screen mismas
+
+  //Back to normal mode so allow saving of settings on power down
+  viewactive = VIEW_NOT_ACTIVE;
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_setup_usb_screen(void)
+{
+  //fw 0.2.51, "USB drive" (docs/plans/ux-makeover.md section 2, design artboard UsbDrive): the scope and the PC as
+  //1.00o5 drew them, what is going on in three plain lines. fw 0.2.105 (owner, 2026-10-22): the Settings / Diagnostics
+  //header with Back at the top right (ui_page_header) instead of the Exit button at the lower right
+  static const char *lines[3] =
+  {
+    "The SD card is now a USB drive on the PC.",
+    "PC control is disconnected until you leave this screen.",
+    "Eject the drive on the PC before tapping Back."
+  };
+  int i, usb_drive_hold;
+
+  //The whole screen cleared, the header with the title and Back (the only control on the screen)
+  ui_page_header("USB drive", 0);
+
+  //Set the light color for the equipment borders
+  display_set_fg_color(0x00AAAAAA);
+
+  //Draw the computer screen
+  display_fill_rounded_rect(470, 110, 250, 180, 2);
+  display_fill_rect(580, 290, 30, 20);
+  display_fill_rounded_rect(550, 310, 90, 10, 2);
+
+  //Draw the scope
+  display_fill_rounded_rect(80, 190, 180, 130, 2);
+
+  //Draw the cable
+  display_fill_rect(210, 178, 10, 12);
+  display_fill_rect(213, 150, 4, 30);
+  display_fill_rect(213, 150, 152, 4);
+  display_fill_rect(361, 154, 4, 102);
+  display_fill_rect(361, 252, 98, 4);
+  display_fill_rect(458, 249, 12, 10);
+
+  //Fill in the screens with a blue color
+  display_set_fg_color(DARKBLUE_COLOR);
+  display_fill_rect(477, 119, 236, 162);
+  display_fill_rect(88, 200, 164, 110);
+
+  //Draw a dark border around the blue screens
+  display_set_fg_color(0x00111111);
+  display_draw_rect(477, 119, 236, 162);
+  display_draw_rect(88, 200, 164, 110);
+
+  //What it means, in the 16 px font
+  display_set_font(&font_3);
+  display_set_fg_color(WHITE_COLOR);
+
+  for(i = 0; i < 3; i++)
+    display_text(40, 342 + 24 * i, (int8 *)lines[i]);
+
+  //Stop the USB interface
+  usb_device_disable();
+
+  USB_CH340 = 0;      //serial mode OFF, enable MSC
+  usb_device_init();
+
+  //Start the USB interface
+  usb_device_enable();
+
+  //fw 0.2.78: no host request reaches the scope as a drive (the serial port is gone); should one get through, it gets
+  //E_BUSY "USB drive mode": this screen never closes by itself while the PC may hold the drive (protocol 1.23)
+  usb_drive_hold = pc_glue_ui_hold(PC_HOLD_USB_DRIVE);
+
+  //Wait for the user to touch Back to quit
+  while(1)
+  {
+    //Scan the touch panel for touch
+    tp_i2c_read_status();
+
+    //Check if there is touch
+    if(havetouch)
+    {
+      //Check if touch within the Back button: pressed while the finger is on it, as on Settings
+      if(ui_page_back_hit(xtouch, ytouch))
+      {
+        ui_page_back(1);
+
+        if (mounted_to_PC)
+        {
+          scope_display_error();
+          
+          //Wait until touch is released, then Back is drawn released again
+          tp_i2c_wait_for_touch_release();
+          ui_page_back(0);
+        }
+        else 
+        {  
+          //Stop the USB interface
+          usb_device_disable();
+          
+          USB_CH340 = 1;      //serial mode on
+          usb_device_init();
+          //Start the USB interface
+          usb_device_enable();
+          
+          //Touched Back so wait until touch is released and then quit
+          tp_i2c_wait_for_touch_release();
+          
+          break;
+        }
+      }
+    }
+  }
+  
+  pc_glue_ui_hold(usb_drive_hold);
+
+  //Stop the USB interface
+  //usb_device_disable();
+
+  //Re-sync the system files
+  scope_sync_thumbnail_files();
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_setup_right_control_menu(void)
+{
+  //Setup for clearing right menu bar
+  display_set_fg_color(BLACK_COLOR);
+
+  //Clear the right bar for the control buttons
+  display_fill_rect(730, 0, 70, 480);
+
+  //Display the control button
+  scope_control_button(0);
+
+  //Check in which state the right menu is in
+  if(scopesettings.rightmenustate == 0)
+  {
+    //Main control state so draw the always used buttons; fw 0.2.56: the spectrum leaves the cursor slots empty
+    //(ui_p1_shown) until spectrum markers exist; fw 0.2.65: MEASURES opens the spectrum's own list there
+    if(ui_p1_shown(UI_P1_TCURSOR, ctrl_page_spectrum()))
+      scope_t_cursor_button(0);
+
+    //fw 0.2.69: Frequency response shows T CURSOR (C1 / C2) and MEASURES, not V CURSOR (ui_p1_shown)
+    if(ui_p1_shown(UI_P1_VCURSOR, ctrl_page_spectrum()))
+      scope_v_cursor_button(0);
+
+    if(ui_p1_shown(UI_P1_MEASURES, ctrl_page_spectrum()))
+      scope_measures_button(0);
+
+    scope_save_picture_button(0);
+
+    //Check if in wave view mode (Scope mode)
+    if(scopesettings.waveviewmode)
+    {
+      //Wave view mode buttons
+      scope_previous_wave_button(0);
+      scope_next_wave_button(0);
+      scope_delete_wave_button(0);
+    }    
+    else
+    {
+      //Main control mode buttons
+      scope_run_stop_button(0);
+      scope_auto_set_button(0);
+      scope_save_wave_button(0);
+    }
+  }
+  //fw 0.2.56: page two is the CTRL page (Display, Trace style or Analyse, Grid, the steppers, 50 % TRIG; ctrl_page.c).
+  //The waveform viewer keeps 1.00o5's page: V+ / V- per channel and Show grid.
+  if(scopesettings.rightmenustate == 1)
+  {
+    if(scopesettings.waveviewmode)
+    {
+      scope_channel_sensitivity_control(&scopesettings.channel1, 0, 0);
+      scope_channel_sensitivity_control(&scopesettings.channel2, 0, 0);
+      scope_show_grid_button(0);
+    }
+    else
+      ctrl_page_draw();
+  }
+   //Check in which DC shift calibration set menu - center position on signal
+  if(scopesettings.rightmenustate == 2)
+  {
+    //Channel sensitivity state, this menu for - center position on signal
+    scope_channel_sensitivity_control(&scopesettings.channel1, 0, 0);
+    scope_channel_sensitivity_control(&scopesettings.channel2, 0, 0);
+    
+    //add visible value dc_shift_center
+    scope_channel_dcshift_value();
+      
+    //Next calibration page
+    scope_next_cal_button(0);
+  } 
+  //Check in which DC shift calibration set menu - size displayed signal
+  if(scopesettings.rightmenustate == 3)
+  {
+    //Channel sensitivity state, this menu for - size displayed signal
+    scope_channel_sensitivity_control(&scopesettings.channel1, 0, 0);
+    scope_channel_sensitivity_control(&scopesettings.channel2, 0, 0);
+    
+    //add visible value dc_shift_size
+    scope_channel_dcshift_value();
+      
+    //Next calibration page
+    scope_next_cal_button(0);
+  }  
+  //Check in which DC shift calibration set menu - adjust measurement values
+  if(scopesettings.rightmenustate == 4)
+  {
+    //Channel sensitivity state, this menu for - adjust measurement values
+    scope_channel_sensitivity_control(&scopesettings.channel1, 0, 0);
+    scope_channel_sensitivity_control(&scopesettings.channel2, 0, 0);
+    
+    //add visible value dc_shift_value
+    scope_channel_dcshift_value();
+      
+    //Next calibration page
+    scope_end_cal_button(0);
+  }  
+  //-----------------------------
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_setup_right_file_menu(void)
+{
+  //Set black color for background
+  display_set_fg_color(BLACK_COLOR);
+
+  //Clear the right menu bar
+  display_fill_rect(730, 0, 70, 480);
+
+  //Add the buttons
+  scope_return_button(0);
+  scope_select_all_button(0);
+  scope_select_button(0);
+  scope_delete_button(0);
+  scope_page_up_button(0);
+  scope_page_down_button(0);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_setup_bottom_file_menu(int mode)
+{
+  PTHUMBNAILDATA thumbnaildata;   
+    
+  //Check if background needs to be saved
+  if(mode == VIEW_BOTTON_MENU_INIT)
+  {
+    //Save the screen rectangle where the menu will be displayed
+    display_copy_rect_from_screen(0, 390, 800, 90);
+  }
+
+  //Check if it needs to be drawn
+  if(mode & VIEW_BOTTON_MENU_SHOW)
+  {
+    //Draw the background in grey
+    display_set_fg_color(DARKGREY_COLOR);
+    display_fill_rect(0, 390, 800, 90);
+
+    //Draw the filename in white
+    display_set_fg_color(WHITE_COLOR);
+    display_set_font(&font_5);
+    //display_text(20, 392, viewfilename);
+    
+      if(onoffRTC) //if RTCon view rtc info
+        {
+        thumbnaildata = &viewthumbnaildata[viewcurrentindex];
+        decodethumbnailfilename(thumbnaildata->filename);
+        display_text(20, 392, filenameRTC);
+        }   else display_text(20, 392, viewfilename);
+    
+    //Setup the buttons
+    scope_bmp_return_button(0);    
+    scope_bmp_delete_button(0);
+    scope_bmp_previous_button(0);
+    scope_bmp_next_button(0);
+    
+    //Signal menu is visible
+    viewbottommenustate = VIEW_BOTTON_MENU_SHOW | VIEW_BOTTOM_MENU_ACTIVE;
+  }
+  else
+  {
+    //Hide the menu bar
+    display_copy_rect_to_screen(0, 390, 800, 90);
+
+    //Signal menu is not visible
+    viewbottommenustate = VIEW_BOTTON_MENU_HIDE | VIEW_BOTTOM_MENU_ACTIVE;
+  }
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+// Right side bar functions
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_control_button(int mode)
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Grey color for inactive button
+    display_set_fg_color(GREY_COLOR);
+  }
+  else
+  {
+    //Orange color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(739, 5, 51, 50, 2);
+
+  //Draw the edge
+  display_set_fg_color(LIGHTGREY1_COLOR);
+  display_draw_rounded_rect(739, 5, 51, 50, 2);
+
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(748, 22, "CTRL");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+//fw 0.2.68 (owner): one run state for the chip and the button (ui_ctrl.h ui_run_view); a host acquisition in progress
+//counts as running (pc_glue_host_busy). fw 0.2.71: in Frequency response the trigger is not used, so a sweep (a single one
+//too) reads RUN, never WAIT
+int scope_run_view(void)
+{
+  return ui_run_view(scopesettings.runstate, (scopesettings.triggermode == 1) && !triggerlong && !bode_view_active(),
+                     pc_glue_host_busy());
+}
+
+//What the chip and the button last drew (UI_RUN_*; 0xFF: not drawn), for pc_run_follow
+uint8 scope_run_chip_shown = 0xFF;
+uint8 scope_run_button_shown = 0xFF;
+
+//fw 0.2.68 (owner, reverses 0.2.63): the button shows the ACTION a tap does: green "RUN" while stopped, red "STOP"
+//while running or waiting (white text on red, black on green); orange while touched as every bar button
+void scope_run_stop_button(int mode)
+{
+  int         view = scope_run_view();
+  int         act = (view != UI_RUN_STOP) ? 1 : 0;
+  const char *s = ui_run_action[act];
+
+  display_set_fg_color(mode ? ITEM_ACTIVE_COLOR : act ? RED_COLOR : GREEN_COLOR);
+
+  //Draw the body of the button
+  display_fill_rounded_rect(739, 65, 51, 50, 2);
+
+  //Draw the edge
+  display_set_fg_color(0x00505050);
+  display_draw_rounded_rect(739, 65, 51, 50, 2);
+
+  display_set_fg_color((act && !mode) ? WHITE_COLOR : BLACK_COLOR);
+  display_set_font(&font_3);
+  display_text(765 - ui_text_width(&font_3, s) / 2, 65 + (50 - font_3.height) / 2, (int8 *)s);
+  scope_run_button_shown = (uint8)view;
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_auto_set_button(int mode)
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Black color for inactive button
+    display_set_fg_color(DARKGREY_COLOR);  //black?0x00202020
+  }
+  else
+  {
+    //Orange color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(739, 425, 51, 50, 2);
+
+  //Draw the edge
+  display_set_fg_color(0x00505050);
+  display_draw_rounded_rect(739, 425, 51, 50, 2);
+
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text; fw 0.2.51: "Auto..." while the spectrum view's Auto runs (a tap cancels it)
+  if(PC_AUTOSET_RUNNING())
+  {
+    display_set_font(&font_2);
+    display_text(739 + (51 - ui_text_width(&font_2, "Auto...")) / 2, 443, "Auto...");
+    return;
+  }
+
+  display_set_font(&font_3);
+  display_text(746, 435, "AUTO");
+  display_text(753, 450, "SET");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_next_wave_button(int mode)
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Black color for inactive button
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Orange color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(739, 65, 51, 50, 2);
+
+  //Draw the edge
+  display_set_fg_color(0x00505050);
+  display_draw_rounded_rect(739, 65, 51, 50, 2);
+
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(749, 75, "Next");
+  display_text(748, 90, "wave");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_previous_wave_button(int mode)
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Black color for inactive button
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Orange color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(739, 125, 51, 50, 2);
+  
+  //Draw the edge
+  display_set_fg_color(0x00505050);
+  display_draw_rounded_rect(739, 125, 51, 50, 2);
+
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(749, 135, "Prev");
+  display_text(748, 150, "wave");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_t_cursor_button(int mode)
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Black color for inactive button
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Orange color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(739, 185, 51, 50, 2);
+
+  //Draw the edge
+  display_set_fg_color(0x00505050);
+  display_draw_rounded_rect(739, 185, 51, 50, 2);
+
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(746, 195, "T");
+  display_text(765, 195, "CU");
+  display_text(746, 210, "RSOR");
+
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_v_cursor_button(int mode)
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Black color for inactive button
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Orange color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(739, 245, 51, 50, 2);
+
+  //Draw the edge
+  display_set_fg_color(0x00505050);
+  display_draw_rounded_rect(739, 245, 51, 50, 2);
+
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(746, 255, "V");
+  display_text(765, 255, "CU");
+  display_text(746, 270, "RSOR");
+  
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_measures_button(int mode)
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Black color for inactive button
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Orange color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(739, 305, 51, 50, 2);
+
+  //Draw the edge
+  display_set_fg_color(0x00505050);
+  display_draw_rounded_rect(739, 305, 51, 50, 2);
+
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(746, 315, "MEAS");
+  display_text(746, 330, "URES");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_save_picture_button(int mode)
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Black color for inactive button
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Orange color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(739, 365, 51, 50, 2);
+
+  //Draw the edge
+  display_set_fg_color(0x00505050);
+  display_draw_rounded_rect(739, 365, 51, 50, 2);
+
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(746, 375, "SAVE");
+  display_text(753, 390, "PIC");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_save_wave_button(int mode)
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Black color for inactive button
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Orange color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(739, 125, 51, 50, 2);
+
+  //Draw the edge
+  display_set_fg_color(0x00505050);
+  display_draw_rounded_rect(739, 125, 51, 50, 2);
+
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(746, 135, "SAVE");
+  display_text(746, 150, "WAVE");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_delete_wave_button(int mode)
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Black color for inactive button
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Orange color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(739, 425, 51, 50, 2);
+
+  //Draw the edge
+  display_set_fg_color(0x00505050);
+  display_draw_rounded_rect(739, 425, 51, 50, 2);
+
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(745, 436, "Delete");
+  display_text(748, 449, "wave");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_50_percent_trigger_button(int mode)
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Black color for inactive button
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Orange color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(739, 425, 51, 50, 2);
+
+  //Draw the edge
+  display_set_fg_color(0x00505050);
+  display_draw_rounded_rect(739, 425, 51, 50, 2);
+
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(753, 435, "50%");//752 436
+  display_text(749, 450, "TRIG");//449
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_show_grid_button(int mode)      
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Black color for inactive button
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Orange color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(739, 425, 51, 50, 2);
+
+  //Draw the edge
+  display_set_fg_color(0x00505050);
+  display_draw_rounded_rect(739, 425, 51, 50, 2);
+
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(746, 436, "Show");
+  display_text(752, 449, "grid");
+}
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_next_cal_button(int mode)      
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Darkgray color for inactive button
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Orange color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(739, 425, 51, 50, 2);
+
+  //Draw the edge
+  display_set_fg_color(0x00505050);
+  display_draw_rounded_rect(739, 425, 51, 50, 2);
+
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(RED_COLOR);        //white
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(748, 436, "Next");
+  display_text(752, 449, "page");
+}
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_end_cal_button(int mode)      
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Darkgray color for inactive button
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Orange color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(739, 425, 51, 50, 2);
+
+  //Draw the edge
+  display_set_fg_color(0x00505050);
+  display_draw_rounded_rect(739, 425, 51, 50, 2);
+
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(GREEN_COLOR);        //white
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(751, 436, "END");    //748
+  display_text(752, 449, "cal.");
+}
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_sensitivity_control(PCHANNELSETTINGS settings, int type, int mode)
+{
+  uint32 y;
+
+  //Check if V+ is active or inactive
+  if((type == 0) && (mode != 0))
+  {
+    //Orange color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+  else
+  {
+    //Black color for inactive button
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+
+  //Top button
+  display_fill_rounded_rect(739, settings->voltdivypos, 51, 50, 2);
+  
+  //Draw the edge
+  display_set_fg_color(0x00505050);
+  display_draw_rounded_rect(739, settings->voltdivypos, 51, 50, 2);
+
+  //Check if V- is active or inactive
+  if((type != 0) && (mode != 0))
+  {
+    //Orange color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+  else
+  {
+    //Black color for inactive button
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+
+  //Y position o f bottom button
+  y = settings->voltdivypos + 86;
+  
+  //Bottom button
+  display_fill_rounded_rect(739, y, 51, 50, 2);
+
+  //Draw the edge
+  display_set_fg_color(0x00505050);
+  display_draw_rounded_rect(739, y, 51, 50, 2);
+  
+  //Display V+ and V- the text in larger font
+  display_set_font(&font_0);
+  
+  //Check if V+ is active or inactive
+  if((type == 0) && (mode != 0))
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  
+  //Top button text
+  display_text(757, settings->voltdivypos + 18, "V+");
+
+  //Check if V- is active or inactive
+  if((type != 0) && (mode != 0))
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  
+  //Bottom button text
+  display_text(757, settings->voltdivypos + 104, "V-");
+
+  //Display the channel identifier bar with the channel color
+  display_set_fg_color(settings->color);
+  display_fill_rounded_rect(739, settings->voltdivypos + 56, 51, 24, 2);
+
+  //Display the channel identifier in black
+  display_set_fg_color(BLACK_COLOR);
+  display_set_font(&font_2);
+  display_text(754, settings->voltdivypos + 61, settings->buttontext);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_dcshift_value(void)
+{
+
+  //Black color for inactive button
+  display_set_fg_color(BLACK_COLOR);
+  display_fill_rect(755,  83, 50, 15);//99
+  display_fill_rect(755, 248, 50, 15);//264
+
+  display_set_font(&font_2);
+
+  if(scopesettings.rightmenustate == 2)
+  {
+    //channel color for text
+    display_set_fg_color(CHANNEL1_COLOR);
+    display_decimal(755,  83, scopesettings.channel1.dc_shift_center);
+    //channel color for text
+    display_set_fg_color(CHANNEL2_COLOR);
+    display_decimal(755, 248, scopesettings.channel2.dc_shift_center);
+  }
+  
+    if(scopesettings.rightmenustate == 3)
+  {
+    //channel color for text
+    display_set_fg_color(CHANNEL1_COLOR);
+    display_decimal(755,  83, scopesettings.channel1.dc_shift_size);
+    //channel color for text
+    display_set_fg_color(CHANNEL2_COLOR);
+    display_decimal(755, 248, scopesettings.channel2.dc_shift_size);
+  }
+  
+    if(scopesettings.rightmenustate == 4)
+  {
+    //channel color for text
+    display_set_fg_color(CHANNEL1_COLOR);
+    display_decimal(755,  83, scopesettings.channel1.dc_shift_value);
+    //channel color for text
+    display_set_fg_color(CHANNEL2_COLOR);
+    display_decimal(755, 248, scopesettings.channel2.dc_shift_value);
+  }
+
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_return_button(int mode)
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Black color for inactive button
+    display_set_fg_color(LIGHTGREY_COLOR);
+  }
+  else
+  {
+    //Active color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(734, 14, 63, 58, 2);
+
+  //Outline the button
+  display_set_fg_color(LIGHTGREY1_COLOR);
+  display_draw_rounded_rect(734, 14, 63, 58, 2);
+  
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(745, 34, "Return");//747
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_select_all_button(int mode)
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Black color for inactive button
+    display_set_fg_color(LIGHTGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+  else
+  {
+    //White for enabled button
+    display_set_fg_color(WHITE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(734, 93, 63, 58, 2);
+
+  //Outline the button
+  display_set_fg_color(LIGHTGREY1_COLOR);
+  display_draw_rounded_rect(734, 93, 63, 58, 2);
+  
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(746, 106, "Select");
+  display_text(758, 120, "all");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_select_button(int mode)
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Black color for inactive button
+    display_set_fg_color(LIGHTGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+  else
+  {
+    //White for enabled button
+    display_set_fg_color(WHITE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(734, 173, 63, 58, 2);
+
+  //Outline the button
+  display_set_fg_color(LIGHTGREY1_COLOR);
+  display_draw_rounded_rect(734, 173, 63, 58, 2);
+
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(746, 193, "Select");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_delete_button(int mode)
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Black color for inactive button
+    display_set_fg_color(LIGHTGREY_COLOR);
+  }
+  else
+  {
+    //Active color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(734, 253, 63, 58, 2);
+
+  //Outline the button
+  display_set_fg_color(LIGHTGREY1_COLOR);
+  display_draw_rounded_rect(734, 253, 63, 58, 2);
+
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(746, 273, "Delete");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_page_up_button(int mode)
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Black color for inactive button
+    display_set_fg_color(LIGHTGREY_COLOR);
+  }
+  else
+  {
+    //Active color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(734, 333, 63, 58, 2);
+
+  //Outline the button
+  display_set_fg_color(LIGHTGREY1_COLOR);
+  display_draw_rounded_rect(734, 333, 63, 58, 2);
+
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(750, 345, "Page");
+  display_text(758, 360, "up");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_page_down_button(int mode)
+{
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //Black color for inactive button
+    display_set_fg_color(LIGHTGREY_COLOR);
+  }
+  else
+  {
+    //Active color for activated button
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the body of the button
+  display_fill_rounded_rect(734, 413, 63, 58, 2);
+
+  //Outline the button
+  display_set_fg_color(LIGHTGREY1_COLOR);
+  display_draw_rounded_rect(734, 413, 63, 58, 2);
+
+  //Check if inactive or active mode
+  if(mode == 0)
+  {
+    //White text color for inactive button
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Black text color for activated button
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(750, 425, "Page");
+  display_text(748, 442, "down");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+// Bitmap control bar functions
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_bmp_return_button(int mode)
+{
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so black background
+    display_set_fg_color(LIGHTGREY_COLOR);
+  }
+  else
+  {
+    //Active so active color background
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Fill in the body of the button
+  display_fill_rounded_rect(40, 425, 120, 50, 3);
+
+  //Draw rounded rectangle as button border in black
+  display_set_fg_color(BLACK_COLOR);
+  display_draw_rounded_rect(40, 425, 120, 50, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    display_set_bg_color(LIGHTGREY_COLOR);
+  }
+  else
+  {
+    //Active so black foreground and active color background
+    display_set_fg_color(LIGHTGREY_COLOR);
+    display_set_bg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Display the icon with the set colors
+  display_copy_icon_use_colors(return_arrow_icon, 79, 436, 41, 27);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_bmp_delete_button(int mode)
+{
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so black background
+    display_set_fg_color(LIGHTGREY_COLOR);
+  }
+  else
+  {
+    //Active so active color background
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Fill in the body of the button
+  display_fill_rounded_rect(240, 425, 120, 50, 3);
+
+  //Draw rounded rectangle as button border in black
+  display_set_fg_color(BLACK_COLOR);
+  display_draw_rounded_rect(240, 425, 120, 50, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    display_set_bg_color(LIGHTGREY_COLOR);
+  }
+  else
+  {
+    //Active so black foreground and active color background
+    display_set_fg_color(LIGHTGREY_COLOR);
+    display_set_bg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Display the icon with the set colors
+  display_copy_icon_use_colors(waste_bin_icon, 284, 433, 31, 33);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_bmp_previous_button(int mode)
+{
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so black background
+    display_set_fg_color(LIGHTGREY_COLOR);
+  }
+  else
+  {
+    //Active so active color background
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Fill in the body of the button
+  display_fill_rounded_rect(440, 425, 120, 50, 3);
+
+  //Draw rounded rectangle as button border in black
+  display_set_fg_color(BLACK_COLOR);
+  display_draw_rounded_rect(440, 425, 120, 50, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    display_set_bg_color(LIGHTGREY_COLOR);
+  }
+  else
+  {
+    //Active so black foreground and active color background
+    display_set_fg_color(LIGHTGREY_COLOR);
+    display_set_bg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Display the icon with the set colors
+  display_copy_icon_use_colors(previous_picture_icon, 483, 438, 33, 24);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_bmp_next_button(int mode)
+{
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so black background
+    display_set_fg_color(LIGHTGREY_COLOR);
+  }
+  else
+  {
+    //Active so active color background
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Fill in the body of the button
+  display_fill_rounded_rect(640, 425, 120, 50, 3);
+
+  //Draw rounded rectangle as button border in black
+  display_set_fg_color(BLACK_COLOR);
+  display_draw_rounded_rect(640, 425, 120, 50, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    display_set_bg_color(LIGHTGREY_COLOR);
+  }
+  else
+  {
+    //Active so black foreground and active color background
+    display_set_fg_color(LIGHTGREY_COLOR);
+    display_set_bg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Display the icon with the set colors
+  display_copy_icon_use_colors(next_picture_icon, 683, 438, 33, 24);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+// Top bar function
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_menu_button(int mode)
+{
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so dark blue background
+    display_set_fg_color(DARKBLUE_COLOR);//78
+  }
+  else
+  {
+    //Active so pale yellow background
+    display_set_fg_color(PALEYELLOW_COLOR);
+  }
+
+  //Draw the background
+  //display_fill_rounded_rect(0, 0, 80, 38, 3);
+  display_fill_rounded_rect(MENU_BUTTON_XPOS, MENU_BUTTON_YPOS, MENU_BUTTON_WIDTH, MENU_BUTTON_HEIGHT, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Active so black foreground
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Draw the menu symbol
+  display_fill_rect(MENU_BUTTON_XPOS+7,  MENU_BUTTON_YPOS+12, 15, 3);
+  display_fill_rect(MENU_BUTTON_XPOS+7,  MENU_BUTTON_YPOS+17, 15, 3);
+  display_fill_rect(MENU_BUTTON_XPOS+7,  MENU_BUTTON_YPOS+22, 15, 3); 
+  /*
+  display_fill_rect(MENU_BUTTON_XPOS+6,  MENU_BUTTON_YPOS+11, 7, 7);
+  display_fill_rect(MENU_BUTTON_XPOS+15, MENU_BUTTON_YPOS+11, 7, 7);
+  display_fill_rect(MENU_BUTTON_XPOS+6,  MENU_BUTTON_YPOS+20, 7, 7);
+  display_fill_rect(MENU_BUTTON_XPOS+15, MENU_BUTTON_YPOS+20, 7, 7);
+  */
+  //Display the text
+  display_set_font(&font_3);
+  display_text(MENU_BUTTON_XPOS+28, MENU_BUTTON_YPOS+11, "MENU");//32 11
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_main_return_button(int mode)
+{
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so black background
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //Active so white background
+    display_set_fg_color(WHITE_COLOR);
+  }
+
+  //Draw the background
+  display_fill_rect(0, 0, 80, 38);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    display_set_bg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //Active so black foreground and white background
+    display_set_fg_color(BLACK_COLOR);
+    display_set_bg_color(WHITE_COLOR);
+  }
+
+  //Display the icon with the set colors
+  display_copy_icon_use_colors(return_arrow_icon, 20, 5, 41, 27);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+//fw 0.2.68: the top bar sun shows the screen brightness (ui_settings.h): yellow at 100 %, white below; magenta while
+//touched (mode 2). 1.00o5 drew it from its max-light flag (mode 0 / 1).
+void scope_maxlight_item(int mode)
+{
+   //Draw the black background
+   display_set_fg_color(BLACK_COLOR);
+   display_fill_rounded_rect(MAXLIGHT_BUTTON_XPOS, MAXLIGHT_BUTTON_YPOS, MAXLIGHT_BUTTON_WIDTH, MAXLIGHT_BUTTON_HEIGHT, 2); 
+
+  if(mode == 2)
+  {
+    //Active, magenta rounded button
+    display_set_fg_color(MAGENTA_COLOR);
+    display_fill_rounded_rect(MAXLIGHT_BUTTON_XPOS, MAXLIGHT_BUTTON_YPOS, MAXLIGHT_BUTTON_WIDTH, MAXLIGHT_BUTTON_HEIGHT, 2);
+    //Active so black foreground and magenta background
+    display_set_fg_color(BLACK_COLOR);
+    display_set_bg_color(MAGENTA_COLOR);
+  }
+  else
+  {
+    //Yellow sun at maximum, white below, on black
+    display_set_fg_color((scopesettings.screenbrightness >= UI_BRIGHT_MAX) ? YELLOW_COLOR : WHITE_COLOR);
+    display_set_bg_color(BLACK_COLOR);
+  }
+    
+  //Display the icon with the set colors
+  display_copy_icon_use_colors(light_icon, MAXLIGHT_BUTTON_XPOS+10, MAXLIGHT_BUTTON_YPOS+7, 24, 24);    //light-sun icon 10 5 24 24
+  
+  display_set_fg_color(LIGHTGREY_COLOR);
+  display_draw_rounded_rect(MAXLIGHT_BUTTON_XPOS, MAXLIGHT_BUTTON_YPOS, MAXLIGHT_BUTTON_WIDTH, MAXLIGHT_BUTTON_HEIGHT, 2);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+//fw 0.2.68: a new screen brightness from the sun, the slider or the Settings screen: the backlight, and the sun when
+//`sun` (not while the full-screen Settings page covers the top bar; it redraws the sun when it closes)
+void scope_set_brightness(uint8 value, int sun)
+{
+  scopesettings.screenbrightness = (value > UI_BRIGHT_MAX) ? UI_BRIGHT_MAX : value;
+  fpga_set_translated_brightness();
+
+  if(sun)
+    scope_maxlight_item(0);
+}
+
+//The sun tapped: 100 % and back (ui_bright_sun); the Screen brightness slider opens on the new value
+void scope_brightness_sun(void)
+{
+  scope_set_brightness(ui_bright_sun(scopesettings.screenbrightness, &scopesettings.brightback), 1);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_run_stop_text(void)
+{
+  int view = scope_run_view();
+
+  //fw 0.2.68: the state (ui_run_view): green RUN, orange WAIT (single shot armed), red STOP
+  display_set_fg_color((view == UI_RUN_STOP) ? RED_COLOR : (view == UI_RUN_WAIT) ? ORANGE_COLOR : GREEN_COLOR);
+
+  //Fill the box
+  display_fill_rounded_rect(RUN_STOP_TEXT_XPOS, RUN_STOP_TEXT_YPOS, RUN_STOP_TEXT_WIDTH, RUN_STOP_TEXT_HEIGHT, 2);
+
+  //Select the font for the text
+  display_set_font(&font_3);
+
+  //Black text on green and orange, white on red, centred (gives 1.00o5's offsets 1, 5, 2; test_ui)
+  display_set_fg_color((view == UI_RUN_STOP) ? WHITE_COLOR : BLACK_COLOR);
+  display_text(RUN_STOP_TEXT_XPOS + (RUN_STOP_TEXT_WIDTH - ui_text_width(&font_3, ui_run_chip[view])) / 2,
+               RUN_STOP_TEXT_YPOS + 1, (int8 *)ui_run_chip[view]);
+  scope_run_chip_shown = (uint8)view;
+  PC_TOPBAR_DRAWN();
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+//fw 0.2.56 top bar chip (docs/ui-guidelines.md section 3): the grey parameter box over the whole chip, then the coloured
+//block drawn over its left end, rounded only on its outer corners, so the join has no notch. The box is white while the
+//chip is touched (1.00o5's active look), grey otherwise.
+static void scope_chip(uint32 x, uint32 block_w, uint32 w, uint32 block, int active)
+{
+  display_set_fg_color(active ? WHITE_COLOR : LIGHTGREY_COLOR);
+  display_fill_rounded_rect(x, CH_BUTTON_YPOS, w, CH_BUTTON_HEIGHT, 2);
+
+  display_set_fg_color(block);
+  display_fill_rounded_rect(x, CH_BUTTON_YPOS, block_w, CH_BUTTON_HEIGHT, 2);
+  display_fill_rect(x + block_w - 2, CH_BUTTON_YPOS, 2, CH_BUTTON_HEIGHT);
+}
+
+void scope_channel_settings(PCHANNELSETTINGS settings, int mode)
+{
+  int8 **vdtext = 0;
+  uint32 block;
+
+  //Clear the area first
+  display_set_fg_color(BLACK_COLOR);
+  display_fill_rounded_rect(settings->buttonxpos, CH_BUTTON_YPOS, CH_BUTTON_BG_WIDTH, CH_BUTTON_BG_HEIGHT, 2);
+
+  //Block colour: grey while the channel is off (light grey touched), the channel colour while on (black when inverted),
+  //the touched colour while touched
+  if(settings->enable == 0)
+    block = mode ? LIGHTGREY2_COLOR : GREY_COLOR;
+  else if(mode == 0)
+    block = settings->invert ? BLACK_COLOR : settings->color;
+  else
+    block = settings->touchedcolor;
+
+  //fw 0.2.56: the chip construction (grey box, block over it, no notch)
+  scope_chip(settings->buttonxpos, CH_BUTTON_WIDTH, CH_BUTTON_BG_WIDTH, block, mode != 0);
+
+  //Select the font for the text
+  display_set_font(&font_2);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive, black text (inactive & invert channel = yellow text in a yellow outline)
+    if ((settings->invert)&&(settings->enable)) {display_set_fg_color(settings->color); display_draw_rounded_rect(settings->buttonxpos, CH_BUTTON_YPOS, CH_BUTTON_WIDTH, CH_BUTTON_HEIGHT, 2);}
+        else display_set_fg_color(BLACK_COLOR);//zlty text ak inver kanal
+  }
+  else
+  {
+    //Active, white text
+    display_set_fg_color(WHITE_COLOR);
+  }
+
+  //Display the channel identifier text
+  display_text(settings->buttonxpos + 5, CH_BUTTON_YPOS + 11, settings->buttontext);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive, white text
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Active, black text
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Check on which coupling is set
+  if(settings->coupling == 0)
+  {
+    //DC coupling
+    display_text(settings->buttonxpos + 38, CH_BUTTON_YPOS + 3, "DC");
+  }
+  else
+  {
+    //AC coupling
+    display_text(settings->buttonxpos + 38, CH_BUTTON_YPOS + 3, "AC");
+  }
+
+  //Print the probe magnification factor
+  switch(settings->magnification)
+  {
+    case 0:
+      //Times 0.5 magnification
+      display_text(settings->buttonxpos + 63, CH_BUTTON_YPOS + 3, "0.5X");
+
+      //Set the (volts per div or ampere per div) text range to be used for this magnification
+      if(settings->V_A) vdtext = (int8 **)ampere_div_texts[0]; else vdtext = (int8 **)volt_div_texts[0];
+      break;
+
+    case 1:
+      //Times 1 magnification
+      display_text(settings->buttonxpos + 61, CH_BUTTON_YPOS + 3, "1X");
+
+      //Set the volts per div text range to be used for this magnification
+      if(settings->V_A) vdtext = (int8 **)ampere_div_texts[1]; else vdtext = (int8 **)volt_div_texts[1];
+      break;
+      
+    case 2:
+      //Times 10 magnification
+      display_text(settings->buttonxpos + 61, CH_BUTTON_YPOS + 3, "10X");
+
+      //Set the volts per div text range to be used for this magnification
+      if(settings->V_A) vdtext = (int8 **)ampere_div_texts[2]; else vdtext = (int8 **)volt_div_texts[2];
+      break;
+      
+    case 3:
+      //Times 20 magnification
+      display_text(settings->buttonxpos + 61, CH_BUTTON_YPOS + 3, "20X");
+
+      //Set the volts per div text range to be used for this magnification
+      if(settings->V_A) vdtext = (int8 **)ampere_div_texts[3]; else vdtext = (int8 **)volt_div_texts[3];
+      break;
+      
+    case 4:
+      //Times 50 magnification
+      display_text(settings->buttonxpos + 61, CH_BUTTON_YPOS + 3, "50X");
+
+      //Set the volts per div text range to be used for this magnification
+      if(settings->V_A) vdtext = (int8 **)ampere_div_texts[4]; else vdtext = (int8 **)volt_div_texts[4];
+      break;
+      
+    case 5:
+      //Times 100 magnification
+      display_text(settings->buttonxpos + 61, CH_BUTTON_YPOS + 3, "100X");
+
+      //Set the volts per div text range to be used for this magnification
+      if(settings->V_A) vdtext = (int8 **)ampere_div_texts[5]; else vdtext = (int8 **)volt_div_texts[5];
+      break;
+      
+    case 6:
+      //Times 1000 magnification
+      display_text(settings->buttonxpos + 61, CH_BUTTON_YPOS + 3, "1000X");
+
+      //Set the volts per div text range to be used for this magnification
+      if(settings->V_A) vdtext = (int8 **)ampere_div_texts[6]; else vdtext = (int8 **)volt_div_texts[6];
+      break;
+      
+    default: break;
+      //Times 100 magnification
+      //display_text(settings->buttonxpos + 59, CH_BUTTON_YPOS + 3, "1000X");
+
+      //Set the volts per div text range to be used for this magnification
+      //if(settings->V_A) vdtext = (int8 **)ampere_div_texts[2]; else vdtext = (int8 **)volt_div_texts[2];
+      
+  }
+
+  //Display the sensitivity when in range
+  if(settings->displayvoltperdiv < 7)
+  {
+    display_text(settings->buttonxpos + 38, CH_BUTTON_YPOS + 19, vdtext[settings->displayvoltperdiv]);
+  }
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+//fw-hostdt: what the ACQ chip's texts were drawn from, so a record noted at another sample period redraws it
+//(pc_hal_scope.c pc_acq_chip_follow, every main loop pass): the record's period, the UI's pair, the rate setting
+static uint32 acq_chip_drawn = 0xFFFFFFFF;
+
+static uint32 scope_acq_chip_key(void)
+{
+  uint32 h = 2166136261u;
+
+  if(bode_view_active())
+    return 1;
+
+  h = (h ^ (uint32)scope_rate_foreign()) * 16777619u;
+  h = (h ^ (scope_rate_foreign() ? disp_rate_p5() : 0)) * 16777619u;
+  h = (h ^ scopesettings.samplerate) * 16777619u;
+  h = (h ^ scopesettings.timeperdiv) * 16777619u;
+  h = (h ^ scopesettings.long_mode) * 16777619u;
+  return (h ^ acq_view_rate_setting()) * 16777619u;
+}
+
+int scope_acq_chip_stale(void)
+{
+  return scope_acq_chip_key() != acq_chip_drawn;
+}
+
+void scope_acqusition_settings(int mode)
+{
+  const char *line2;
+
+  acq_chip_drawn = scope_acq_chip_key();
+
+  //Clear the area first
+  display_set_fg_color(BLACK_COLOR);
+  display_fill_rounded_rect(ACQ_BUTTON_XPOS, ACQ_BUTTON_YPOS, ACQ_BUTTON_BG_WIDTH, ACQ_BUTTON_BG_HEIGHT, 2);
+
+  //fw 0.2.56: the chip construction. Block: green for the short time bases, orange in roll mode, magenta while touched
+  scope_chip(ACQ_BUTTON_XPOS, ACQ_BUTTON_WIDTH, ACQ_BUTTON_BG_WIDTH,
+             mode ? MAGENTA_COLOR : scopesettings.long_mode ? ORANGE_COLOR : GREEN_COLOR, mode != 0);
+
+  //Select the font for the text
+  display_set_font(&font_2);
+
+  //Black text in the block, white while touched
+  display_set_fg_color(mode ? WHITE_COLOR : BLACK_COLOR);
+
+  //fw 0.2.71 (bode-ui.md 7): in Frequency response the sweep sets the rate for each point: "ACQ" and "Set by / the sweep"
+  if(bode_view_active())
+  {
+    display_text(ACQ_BUTTON_XPOS + 4, ACQ_BUTTON_YPOS + 11, "ACQ");
+    display_set_fg_color(mode ? BLACK_COLOR : WHITE_COLOR);
+    display_text(ACQ_BUTTON_XPOS + BU_ACQ_CHIP_TEXT_X, ACQ_BUTTON_YPOS + 3, (int8 *)bu_acq_chip[0]);
+    display_text(ACQ_BUTTON_XPOS + BU_ACQ_CHIP_TEXT_X, ACQ_BUTTON_YPOS + 19, (int8 *)bu_acq_chip[1]);
+    return;
+  }
+
+  //The chip's words (ui_acq_chip_line2): "ACQ" alone, or over the mode's second line centred in the block
+  line2 = ui_acq_chip_line2(scopesettings.long_mode, scopesettings.average_mode);
+  display_text(ACQ_BUTTON_XPOS + 4, ACQ_BUTTON_YPOS + (line2 ? 3 : 11), "ACQ");
+
+  if(line2)
+    display_text(ACQ_BUTTON_XPOS + (ACQ_BUTTON_WIDTH - ui_text_width(&font_2, line2)) / 2, ACQ_BUTTON_YPOS + 17, (int8 *)line2);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive, white text
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Active, black text
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //fw-hostdt (firmware/AGENTS.md section 103): the record on screen ran at another sample period than the UI's pair (a
+  //host's raw divider): its rate, and what one division of the trace drawn with the UI's pair lasts. A rate tapped in
+  //STOP for the next RUN is the setting and shows as before.
+  if(scope_rate_foreign())
+  {
+    char t[24];
+
+    if(acq_view_rate_setting() != scopesettings.samplerate)
+      display_text(ACQ_BUTTON_XPOS + 38, ACQ_BUTTON_YPOS + 3, (int8 *)acquisition_speed_texts[acq_view_rate_setting()]);
+    else
+    {
+      disp_rate_rate_text(t);
+      display_text(ACQ_BUTTON_XPOS + 38, ACQ_BUTTON_YPOS + 3, (int8 *)t);
+    }
+
+    disp_rate_tdiv_text(t, disp_rate_scale_ps(scope_ui_tdiv_ps(), scope_ui_divider()));
+    display_text(ACQ_BUTTON_XPOS + 38, ACQ_BUTTON_YPOS + 19, (int8 *)t);
+    return;
+  }
+
+  //The rate setting (fw-stoprate: in STOP a rate tapped for the next RUN; the record on screen keeps its own)
+  if(acq_view_rate_setting() < (sizeof(acquisition_speed_texts) / sizeof(int8 *)))
+  {
+    //Display the text from the table
+    display_text(ACQ_BUTTON_XPOS + 38, ACQ_BUTTON_YPOS + 3, (int8 *)acquisition_speed_texts[acq_view_rate_setting()]);
+  }
+
+  //Only display the text when in range of the text array
+  if(scopesettings.timeperdiv < (sizeof(time_div_texts) / sizeof(int8 *)))
+  {
+    //Issue #2 follow-up: orange while the trace is interpolated (20 and 10 ns/div), as the menu's box
+    if((mode == 0) && acq_view_interpolated())
+      display_set_fg_color(ORANGE_COLOR);
+
+    //Display the text from the table
+    display_text(ACQ_BUTTON_XPOS + 38, ACQ_BUTTON_YPOS + 19, (int8 *)time_div_texts[scopesettings.timeperdiv]);
+  }
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+/*
+#include <stdint.h>
+
+#define REG32(addr) (*(volatile uint32 *)(addr))
+
+//CCU registers (verify on your board) 
+#define CCU_BASE              0x01C20000UL
+#define CCU_BUS_CLK_GATING0   REG32(CCU_BASE + 0x60)
+#define CCU_BUS_SOFT_RST0     REG32(CCU_BASE + 0x2D0)
+
+// WDT registers (verify address on your board) 
+#define WDT_BASE              0x01C20CA0UL
+#define WDT_CTRL              REG32(WDT_BASE + 0x00)
+#define WDT_CFG               REG32(WDT_BASE + 0x04)
+#define WDT_MODE              REG32(WDT_BASE + 0x08)
+
+//bits we expect (bit 12 per Allwinner family - verify) 
+#define WDT_BUS_BIT           (1 << 12)
+
+static void delay(volatile uint32 n)
+{
+    while (n--) { asm volatile("nop"); }
+}
+
+void dump_regs(void)
+{
+    volatile uint32_t a, b, c, d;
+    a = CCU_BUS_CLK_GATING0;
+    b = CCU_BUS_SOFT_RST0;
+    c = WDT_CTRL;
+    d = WDT_MODE;
+    // Replace these with your logging / uart print function 
+               usb_send_uint("CLK_GATING0 ", a);
+               usb_send_uint("SOFT_RST0 ", b);
+               usb_send_uint("WDT_CTRL ", c);
+               usb_send_uint("WDT_MODE ", d);
+
+
+            usb_CDC_in_ep_callback();
+    // uart_printf("CLK_GATING0=0x%08x\n", a);
+    // uart_printf("SOFT_RST0 =0x%08x\n", b);
+    // uart_printf("WDT_CTRL  =0x%08x\n", c);
+    // uart_printf("WDT_MODE  =0x%08x\n", d);
+    (void)a;(void)b;(void)c;(void)d;
+}
+
+int try_enable_wdt_clock(void)
+{
+    // Try set-gating + set deassert reset (some platforms require set, others clear) 
+    uint32 before, after;
+
+    before = CCU_BUS_CLK_GATING0;
+    CCU_BUS_CLK_GATING0 = before | WDT_BUS_BIT;
+    delay(1000);
+    after = CCU_BUS_CLK_GATING0;
+    if ((after & WDT_BUS_BIT) == 0) return 0;
+*/
+//********************
+
+#define WDT_BASE        0x01C20C90
+#define WDT_CTRL        (*(volatile uint32 *)(WDT_BASE + 0x00))
+#define WDT_CFG         (*(volatile uint32 *)(WDT_BASE + 0x04))
+#define WDT_MODE        (*(volatile uint32 *)(WDT_BASE + 0x08))
+
+#define CCM_BASE        0x01C20000
+#define BUS_CLK_GATING0 (*(volatile uint32 *)(CCM_BASE + 0x60))
+#define BUS_SOFT_RST0   (*(volatile uint32 *)(CCM_BASE + 0x2C))
+
+void wdt_enable_clock(void)
+{
+    // BIT 31 = Watchdog clock gate
+    BUS_CLK_GATING0 |= (1 << 31);
+    BUS_SOFT_RST0   |= (1 << 31);
+    
+    usb_send_uint("BUS_SOFT_RST0 =  ", BUS_SOFT_RST0); usb_send_uint("CLK_GATING0 =  ", BUS_CLK_GATING0); usb_CDC_in_ep_callback();
+
+
+            
+}
+/*
+printf("CLK_GATING0 = %08X\n", BUS_CLK_GATING0);
+printf("SOFT_RST0   = %08X\n", BUS_SOFT_RST0);
+printf("WDT_MODE    = %08X\n", WDT_MODE);
+printf("WDT_CTRL    = %08X\n", WDT_CTRL);
+*/
+void system_reset(void)
+{
+    wdt_enable_clock();
+
+    // Set shortest timeout (default is 0 -> ~0.5s)
+    WDT_CFG = 0x00000000;
+
+    // Enable WDT + enable reset output
+    WDT_MODE = (1 << 0) | (1 << 1);
+    
+    usb_send_uint("WDT_MODE =  ", WDT_MODE); usb_CDC_in_ep_callback();
+
+    // Start the watchdog
+    WDT_CTRL = 0x01;
+    
+    usb_send_uint("WDT_CTRL =  ", WDT_CTRL); usb_CDC_in_ep_callback();
+
+    while (1) {}  // do ~0.5 s príde HARD RESET
+}
+
+//****************
+
+
+void scope_move_speed(int mode)
+{
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so dark blue background
+    display_set_fg_color(DARKBLUE_COLOR);
+  }
+  else
+  {
+    //Active so pale yellow background
+    display_set_fg_color(PALEYELLOW_COLOR);
+  }
+
+  //Draw the background
+  display_fill_rounded_rect(MOVE_FAST_BUTTON_XPOS, MOVE_FAST_BUTTON_YPOS, MOVE_FAST_BUTTON_WIDTH, MOVE_FAST_BUTTON_HEIGHT, 2);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white text
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Active so black text
+    display_set_fg_color(BLACK_COLOR);
+    
+    //system_reset();
+  }
+
+  //Select the font for the text
+  display_set_font(&font_3);
+
+  //Display the common text
+  display_text(MOVE_FAST_BUTTON_XPOS+6, MOVE_FAST_BUTTON_YPOS+1, "Move");//3 1 496 6
+  
+  //Check on which speed is set
+  if(scopesettings.movespeed == 0)
+  {
+    display_text(MOVE_FAST_BUTTON_XPOS+12, MOVE_FAST_BUTTON_YPOS+16, "fast");//9 16 502
+  }
+  else
+  {
+    display_text(MOVE_FAST_BUTTON_XPOS+9, MOVE_FAST_BUTTON_YPOS+16, "slow");//6 16 499
+  }
+  
+//convert_waveforms_to_csv_excel();  
+  //((void (*)(void))0x00000000)();
+  //system_reset();
+  
+}
+
+
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_trigger_settings(int mode)
+{
+  int8 *modetext = 0;
+
+  //Clear the area first light gray
+  display_set_fg_color(BLACK_COLOR); //LIGHTGREY_COLOR       
+  display_fill_rounded_rect(TRIGGER_BUTTON_XPOS, TRIGGER_BUTTON_YPOS, TRIGGER_BUTTON_BG_WIDTH, TRIGGER_BUTTON_BG_HEIGHT, 2);
+
+  //fw 0.2.56: the chip construction (one grey box behind the green block, no notch; it had its own rounded box before).
+  //Block green, magenta while touched
+  scope_chip(TRIGGER_BUTTON_XPOS, TRIGGER_BUTTON_WIDTH, TRIGGER_BUTTON_BG_WIDTH, mode ? MAGENTA_COLOR : TRIGGER_COLOR, mode != 0);
+
+  //Select the font for the text
+  display_set_font(&font_4);
+
+  //"T" and the edge symbol in the box colour: dark grey on the block, white while touched
+  display_set_fg_color(mode ? WHITE_COLOR : LIGHTGREY_COLOR);
+
+  //Display the channel identifier text
+  display_text(TRIGGER_BUTTON_XPOS+12, TRIGGER_BUTTON_YPOS+10, "T");
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive, white text
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Active, black text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  
+  //Check on which trigger mode is set
+  switch(scopesettings.triggermode)
+  {
+    case 0:
+      modetext = "  Auto";
+      break;
+
+    case 1:
+      modetext = " Single";
+      break;
+
+    case 2:
+      modetext = "Normal";
+      break;
+  }
+
+  //Select the font for the texts
+  display_set_font(&font_2);
+
+  //Check if valid setting
+  if(modetext)
+  {
+    //Display the selected text if so
+    display_text(TRIGGER_BUTTON_XPOS+36, TRIGGER_BUTTON_YPOS+1, modetext);
+  }
+
+  //Clear the area first light gray
+  display_set_fg_color(LIGHTGREY_COLOR); 
+  //Draw the trigger edge symbol
+  scope_trigger_symbol(TRIGGER_BUTTON_XPOS, TRIGGER_BUTTON_YPOS, WHITE_COLOR);
+  
+  //============================================================================
+  //Check on which channel is used for triggering
+  switch(scopesettings.triggerchannel)
+  {
+    //Channel 1
+    case 0:
+      //Check if inactive or active
+      if(mode == 0)
+      {
+        //Inactive, dark channel 1 trigger color box
+        display_set_fg_color(CHANNEL1_TRIG_COLOR);
+      }
+      else
+      {
+        //Active, some blue box
+        display_set_fg_color(0x003333FF);
+      }
+
+      //Fill the channel background
+      display_fill_rounded_rect(TRIGGER_BUTTON_XPOS+35, TRIGGER_BUTTON_YPOS+19, 28, 14, 2);
+
+      //Check if inactive or active
+      if(mode == 0)
+      {
+        //Inactive, black text
+        display_set_fg_color(BLACK_COLOR);
+      }
+      else
+      {
+        //Active, white text
+        display_set_fg_color(WHITE_COLOR);
+      }
+
+      //Display the text
+      display_text(TRIGGER_BUTTON_XPOS+39, TRIGGER_BUTTON_YPOS+19, "CH1");//598
+      break;
+  //****************************************************************************
+    //Channel 2
+    case 1:
+      //Check if inactive or active
+      if(mode == 0)
+      {
+        //Inactive, dark cyan box
+        display_set_fg_color(CHANNEL2_TRIG_COLOR);
+      }
+      else
+      {
+        //Active, some red box
+        display_set_fg_color(0x00FF3333);
+      }
+
+      //Fill the channel background
+      display_fill_rounded_rect(TRIGGER_BUTTON_XPOS+35, TRIGGER_BUTTON_YPOS+19, 28, 14, 2);
+
+      //Check if inactive or active
+      if(mode == 0)
+      {
+        //Inactive, black text
+        display_set_fg_color(BLACK_COLOR);
+      }
+      else
+      {
+        //Active, white text
+        display_set_fg_color(WHITE_COLOR);
+      }
+
+      //Display the text
+      display_text(TRIGGER_BUTTON_XPOS+39, TRIGGER_BUTTON_YPOS+19, "CH2");
+      break;
+  //****************************************************************************    
+    //Channel External
+    case 2:
+      //Check if inactive or active
+      if(mode == 0)
+      {
+        //Inactive, dark cyan box
+        display_set_fg_color(0x00FF7000);
+      }
+      else
+      {
+        //Active, some red box
+        display_set_fg_color(0x00FF3333);
+      }
+
+      //Fill the channel background
+      display_fill_rounded_rect(TRIGGER_BUTTON_XPOS+35, TRIGGER_BUTTON_YPOS+19, 28, 14, 2);
+
+      //Check if inactive or active
+      if(mode == 0)
+      {
+        //Inactive, black text
+        display_set_fg_color(BLACK_COLOR);
+      }
+      else
+      {
+        //Active, white text
+        display_set_fg_color(WHITE_COLOR);
+      }
+
+      //Display the text
+      display_text(TRIGGER_BUTTON_XPOS+40, TRIGGER_BUTTON_YPOS+19, "EXT");
+      break;
+  }
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_generator_settings(int mode)
+{
+  //buffer for text frequency
+  char buffer[16];
+  uint32 hz = 0;
+  int tone;
+
+  //Clear the area first light gray
+  display_set_fg_color(BLACK_COLOR); //LIGHTGREY_COLOR  
+ //display_set_fg_color(LIGHTGREY_COLOR); //LIGHTGREY_COLOR    
+  display_fill_rounded_rect(GEN_BUTTON_XPOS, GEN_BUTTON_YPOS, GEN_BUTTON_BG_WIDTH, GEN_BUTTON_BG_HEIGHT, 2); //BGW 62
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive, green menu button
+    display_set_fg_color(GREEN_COLOR);
+    display_set_bg_color(BLACK_COLOR); //LIGHTGREY_COLOR 
+  }
+  else
+  {
+    //Active, magenta menu button
+    display_set_fg_color(MAGENTA_COLOR);
+  }
+
+  //Fill the button (with wave)
+  //display_draw_rounded_rect(GEN_BUTTON_XPOS, GEN_BUTTON_YPOS, GEN_BUTTON_WIDTH, GEN_BUTTON_HEIGHT, 2);
+  display_draw_rounded_rect(GEN_BUTTON_XPOS, GEN_BUTTON_YPOS, GEN_BUTTON_WIDTH-3, 16, 2);
+  //display_draw_rounded_rect(GEN_BUTTON_XPOS, GEN_BUTTON_YPOS, GEN_BUTTON_BG_WIDTH, 10, 2);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive, orange text
+    display_set_fg_color(ORANGE_COLOR);
+  }
+  else
+  {
+    //Active, white text
+    display_set_fg_color(WHITE_COLOR);
+  }
+
+  //Display the icon with the set colors
+  //display_copy_icon_use_colors(Generator_menu_icon, GEN_BUTTON_XPOS+2, GEN_BUTTON_YPOS+6, 24, 24);//
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive, white text
+    display_set_fg_color(LIGHTGREY_COLOR);
+  }
+  else
+  {
+    //Active, black text
+    display_set_fg_color(WHITE_COLOR);
+  }
+    
+  //Fill the settings background
+  display_fill_rounded_rect(GEN_BUTTON_XPOS, GEN_BUTTON_YPOS, GEN_BUTTON_BG_WIDTH, 35, 2);//28+33=61/
+  //display_fill_rounded_rect(GEN_BUTTON_XPOS+GEN_BUTTON_WIDTH, GEN_BUTTON_YPOS, 33, 35, 2);//28+33=61
+  
+    
+      //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive, white text
+    display_set_fg_color(WHITE_COLOR);
+  }
+  else
+  {
+    //Active, black text
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Select the font for the texts
+  display_set_font(&font_2);
+
+  //Check if valid setting
+ // if(modetext)
+ // {
+    //Display the selected text if so
+    //display_text(GEN_BUTTON_XPOS+30, TRIGGER_BUTTON_YPOS+1, modetext);
+  //display_text(GEN_BUTTON_XPOS+31, GEN_BUTTON_YPOS+2, "100%");//+30 +1
+  
+//      extern uint32 a,b,c,d,e,f;
+    
+  //  fpgasettings.gen_duty = d;
+  //  fpga_set_generator_duty(fpgasettings.gen_duty); 
+    
+//  fpgasettings.gen_freq = e;
+//  fpga_set_generator_freq(fpgasettings.gen_freq);
+  
+  //convert duty number to text with % (fw 0.2.71, bode-ui.md 7: while a frequency response sweep runs, the tone being
+  //measured, duty 50 %, on)
+  tone = bode_view_gen_tone(&hz);
+  make_value_to_text(buffer, tone ? 50 : fpgasettings.gen_duty, '%');
+  
+  display_text(GEN_BUTTON_XPOS+25, GEN_BUTTON_YPOS+2, buffer);//+30 +1
+  
+  //display_text(GEN_BUTTON_XPOS+27, GEN_BUTTON_YPOS+2, "100%");//+30 +1
+ //display_text(GEN_BUTTON_XPOS+27, GEN_BUTTON_YPOS+10, "100%");//+30 +1
+
+  //Square wave (the only one without a DAC): orange frequency text while inactive
+  if(!mode) display_set_fg_color(ORANGE_COLOR);
+ 
+  //convert freq number to text with dot and Hz kHz MHz
+  make_freq_to_text(buffer, tone ? hz : fpgasettings.gen_freq);
+  //display_text(GEN_MENU_XPOS + 68, GEN_MENU_YPOS + 132, buffer);
+  display_text(GEN_BUTTON_XPOS+6, GEN_BUTTON_YPOS+19, buffer);//
+  
+  if((tone || fpgasettings.gen_enable)&&(!mode))
+  {
+    display_set_fg_color(GREEN_COLOR);
+    display_draw_rounded_rect(GEN_BUTTON_XPOS, GEN_BUTTON_YPOS, GEN_BUTTON_BG_WIDTH, GEN_BUTTON_BG_HEIGHT, 2);
+  }
+  else if((!fpgasettings.gen_enable)&&(!mode))
+  {
+    display_set_fg_color(RED_COLOR);
+    display_draw_rounded_rect(GEN_BUTTON_XPOS, GEN_BUTTON_YPOS, GEN_BUTTON_BG_WIDTH, GEN_BUTTON_BG_HEIGHT, 2);
+  }
+  
+  //display_text(GEN_BUTTON_XPOS+31, GEN_BUTTON_YPOS+19, "1kHz");//+30 +1
+  //display_text(GEN_BUTTON_XPOS+31, GEN_BUTTON_YPOS+22, "1kHz");//+30 +1
+  
+
+  //Clear the area first light gray
+  //display_set_fg_color(LIGHTGREY_COLOR); 
+  //Draw the trigger edge symbol
+  //scope_trigger_symbol(GEN_BUTTON_XPOS, GEN_BUTTON_YPOS);
+//-------------
+  /*
+  //Check on which channel is used for triggering
+  switch(scopesettings.triggerchannel)
+  {
+    //Channel 1
+    case 0:
+      //Check if inactive or active
+      if(mode == 0)
+      {
+        //Inactive, dark channel 1 trigger color box
+        display_set_fg_color(CHANNEL1_TRIG_COLOR);
+      }
+      else
+      {
+        //Active, some blue box
+        display_set_fg_color(0x003333FF);
+      }
+
+      //Fill the channel background
+      display_fill_rounded_rect(TRIGGER_BUTTON_XPOS+35, TRIGGER_BUTTON_YPOS+19, 28, 14, 2);
+
+      //Check if inactive or active
+      if(mode == 0)
+      {
+        //Inactive, black text
+        display_set_fg_color(BLACK_COLOR);
+      }
+      else
+      {
+        //Active, white text
+        display_set_fg_color(WHITE_COLOR);
+      }
+
+      //Display the text
+      display_text(TRIGGER_BUTTON_XPOS+39, TRIGGER_BUTTON_YPOS+19, "CH1");//598
+      break;
+
+  }
+  //---------------
+  */
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_battery_status(void)
+{   
+  uint32    batterychargelevel;
+  uint32    batterycharging; 
+  //uint32    xpos = 703;   //position text xxx % battery
+  
+  batterychargelevel = scopesettings.batterychargelevel;
+  batterycharging = scopesettings.batterycharging;
+  
+  //Prepare the battery symbol in a working buffer to avoid flicker
+  display_set_screen_buffer(displaybuffertmp);//1
+
+  //Clear the background
+  display_set_fg_color(BLACK_COLOR);
+  display_fill_rect(701, 5, 25, 13);//700 5 26 13
+
+  //Draw an empty battery symbol in white
+  display_set_fg_color(WHITE_COLOR);
+  display_fill_rect(701, 9, 2, 4);//700
+  display_fill_rect(703, 5, 22, 12);//702 5 23 12
+
+  //Check if there is any charge
+  if(batterychargelevel)
+  {
+    //Keep charge level on max if above
+    if(batterychargelevel > 20)
+    {
+      //Max for displaying the level
+      batterychargelevel = 20;
+    }
+
+    //Check if charge level is low
+    if(batterychargelevel < 4)
+    {
+      //Draw the level indicator in red
+      display_set_fg_color(RED_COLOR);
+    }
+    else
+    {
+      //Draw the level indicator in dark green
+      display_set_fg_color(DARKGREEN_COLOR);
+    }
+
+    //Draw the indicator based on the level
+    display_fill_rect(724 - batterychargelevel, 6, batterychargelevel, 10);//723
+  }
+
+  //Draw the battery charging indicator when plugged in
+  if(batterycharging)
+  {
+#if 0
+    //Some light blue color
+    display_set_fg_color(0x002222FF);
+
+    //Draw an arrow when charging
+    display_draw_horz_line(10, 708, 718);
+    display_draw_horz_line(11, 708, 718);
+    display_draw_horz_line(12, 708, 718);
+    display_draw_vert_line(719, 8, 14);
+    display_draw_vert_line(720, 9, 13);
+    display_draw_vert_line(721, 10, 12);
+    display_draw_vert_line(722, 11, 11);
+#else
+    //Some orange color
+    display_set_fg_color(0x00FF6A00);
+
+    //Draw a lightning bolt when charging
+    display_draw_horz_line( 7, 715, 716);
+    display_draw_horz_line( 8, 713, 716);
+    display_draw_horz_line( 9, 711, 715);
+    display_draw_horz_line(10, 709, 715);
+    display_draw_horz_line(11, 707, 711);
+    display_draw_horz_line(12, 705, 709);
+    display_draw_horz_line(11, 713, 715);
+    display_draw_horz_line(10, 719, 723);
+    display_draw_horz_line(11, 717, 721);
+    display_draw_horz_line(12, 713, 719);
+    display_draw_horz_line(13, 713, 717);
+    display_draw_horz_line(14, 712, 715);
+    display_draw_horz_line(15, 712, 713);
+#endif
+  } 
+  ///*
+  else
+  {
+      
+    if (batterychargelevel < 20)
+    {
+        //Display the text xx capacity in %
+        display_set_fg_color(DARKBLUE_COLOR);
+        display_set_font(&font_2);
+        display_decimal(708, 4, batterychargelevel*5 );//703 5
+    //if (batterychargelevel < 20) xpos += 5;// move text right if <100%
+    //display_decimal(xpos, 5, batterychargelevel*6 );//703 5
+    }
+  }
+  //*/
+  //Copy it to the actual screen; while Diagnostics shows, to the scope screen kept under it (fw 0.2.63: the icon was
+  //drawn over the Diagnostics header)
+  display_set_source_buffer(displaybuffertmp);//1
+  display_set_screen_buffer(ui_diag_scope_buffer());
+  display_copy_rect_to_screen(701, 5, 25, 13);//700 5 26 13
+  display_set_screen_buffer((uint16 *)maindisplaybuffer);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+// Menu functions
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_open_main_menu(void)
+{
+  int row;
+
+  //Setup the menu in a separate buffer to be able to slide it onto the screen
+  display_set_screen_buffer(displaybuffertmp);//1
+
+  //Draw the background in dark grey
+  display_set_fg_color(DARKGREY_COLOR);
+
+  //Fill the background
+  display_fill_rect(MAIN_MENU_XPOS, MAIN_MENU_YPOS, MAIN_MENU_WIDTH, MAIN_MENU_HEIGHT);
+
+  //Draw the edge in a lighter grey
+  display_set_fg_color(LIGHTGREY_COLOR);
+
+  //Draw the edge
+  display_draw_rect(MAIN_MENU_XPOS, MAIN_MENU_YPOS, MAIN_MENU_WIDTH, MAIN_MENU_HEIGHT);
+
+  //Black lines between the rows (104, 163, 222, ... as 1.00o5)
+  display_set_fg_color(BLACK_COLOR);
+
+  for(row = 1; row < UI_MM_ROWS; row++)
+    display_draw_horz_line(ui_mm_row_top(row) - 1, 9, 140);
+
+  //Display the menu items (fw 0.2.51: the rows of ui_menu.h, modes first, USB drive last)
+  for(row = 0; row < UI_MM_ROWS; row++)
+    scope_main_menu_item(row, 0);
+
+  //Set source and target for getting it on the actual screen
+  display_set_source_buffer(displaybuffertmp);//1
+  display_set_screen_buffer((uint16 *)maindisplaybuffer);
+
+  //Slide the image onto the actual screen. The speed factor makes it start fast and end slow, Smaller value makes it slower.
+  display_slide_top_rect_onto_screen(MAIN_MENU_XPOS, MAIN_MENU_YPOS, MAIN_MENU_WIDTH, MAIN_MENU_HEIGHT, 63039);//3  149 233
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+//Main menu row icons without a bitmap, drawn in the current colour at the top of the row's button (y)
+
+//Scope: one period of a sine wave over x / y axes (fw 0.2.68, owner), 25 px wide: the axes in a darker grey through
+//the centre (the zero line at y + 19, the vertical at the middle column), then the sine on top, the rounded
+//18.5 - 9.5 sin(2 pi x / 24) per column (2 px shorter than 0.2.63's, which touched the top), neighbouring columns joined
+//so the 1 px stroke has no gaps, in fg (white, black while touched); the axes keep their grey.
+static void scope_main_menu_wave_icon(uint32 y, uint32 fg)
+{
+  static const uint8 sine[25] = { 19, 16, 14, 12, 10, 9, 9, 9, 10, 12, 14, 16, 19, 21, 23, 25, 27, 28, 28, 28, 27, 25, 23,
+                                  21, 19 };
+  uint32 x = MAIN_MENU_XPOS + 15, i;
+
+  display_set_fg_color(UI_MM_AXIS_COLOR);
+  display_draw_horz_line(y + 19, x, x + 24);
+  display_draw_vert_line(x + 12, y + 8, y + 29);
+  display_set_fg_color(fg);
+
+  for(i = 1; i < sizeof(sine); i++)
+    display_draw_line(x + i - 1, y + sine[i - 1], x + i, y + sine[i]);
+}
+
+//Spectrum analyser: a base line with spectral lines (fw 0.2.28)
+static void scope_main_menu_spectrum_icon(uint32 y)
+{
+  static const uint8 bars[] = { 4, 7, 22, 9, 5, 14, 4, 6, 10, 3, 5, 2 };
+  uint32 i;
+
+  display_draw_horz_line(y + 30, MAIN_MENU_XPOS + 15, MAIN_MENU_XPOS + 40);
+
+  for(i = 0; i < sizeof(bars); i++)
+    display_draw_vert_line(MAIN_MENU_XPOS + 16 + 2 * i, y + 29 - bars[i], y + 29);
+}
+
+//Frequency response (bode-ui.md 1a, owner, fw 0.2.69): a low-pass magnitude response over an L frame
+static void scope_main_menu_bode_icon(uint32 y, uint32 fg)
+{
+  uint32 x = MAIN_MENU_XPOS + 15;
+
+  display_set_fg_color(UI_MM_AXIS_COLOR);
+  display_draw_vert_line(x, y + 8, y + 29);
+  display_draw_horz_line(y + 29, x, x + 24);
+
+  display_set_fg_color(fg);
+  display_draw_horz_line(y + 12, x + 2, x + 10);
+  display_draw_horz_line(y + 13, x + 11, x + 12);
+  display_draw_line(x + 13, y + 14, x + 24, y + 25);
+}
+
+//One row of the main menu: mode 0 normal, 1 touched (Settings stays yellow while its fold-out is open, as 1.00o5)
+void scope_main_menu_item(int row, int mode)
+{
+  const ui_mm_label *l = &ui_mm_labels[row];
+  uint32 y  = ui_mm_row_top(row) + UI_MM_BTN_DY;
+  uint32 bg = !mode ? DARKGREY_COLOR : (row == UI_MM_SETTINGS) ? YELLOW_COLOR : 0x00CCCCCC;
+  uint32 xc = MAIN_MENU_XPOS + 93;
+  uint32 fg;
+
+  display_set_fg_color(bg);
+  display_fill_rounded_rect(UI_MM_BTN_X, y, UI_MM_BTN_W, UI_MM_BTN_H, 3);
+
+  //Icons with the set colors; fw 0.2.68: the Frequency response row grey where it cannot open (no filter / DDS, the viewer)
+  fg = mode ? BLACK_COLOR : ((row == UI_MM_BODE) && !pc_glue_bode_available()) ? 0x00686868 : WHITE_COLOR;
+  display_set_fg_color(fg);
+  display_set_bg_color(bg);
+
+  switch(row)
+  {
+    case UI_MM_SCOPE:       scope_main_menu_wave_icon(y, mode ? BLACK_COLOR : WHITE_COLOR); break;
+    case UI_MM_SPECTRUM:    scope_main_menu_spectrum_icon(y); break;
+    case UI_MM_BODE:        scope_main_menu_bode_icon(y, fg); break;
+    case UI_MM_PICTURES:    display_copy_icon_use_colors(picture_view_icon, MAIN_MENU_XPOS + 15, y + 6, 24, 24); break;
+    case UI_MM_WAVEFORMS:   display_copy_icon_use_colors(waveform_view_icon, MAIN_MENU_XPOS + 15, y + 6, 24, 24); break;
+    case UI_MM_SETTINGS:    display_copy_icon_use_colors(Other_settings_icon, MAIN_MENU_XPOS + 15, y + 6, 24, 24); break;
+    case UI_MM_DIAGNOSTICS: display_copy_icon_use_colors(diagnostic_view_icon, MAIN_MENU_XPOS + 15, y + 4, 24, 24); break;
+    default:                display_copy_icon_use_colors(usb_icon, MAIN_MENU_XPOS + 18, y + 2, 18, 25); break;
+  }
+
+  //The label centred right of the icon: two lines, or one in the middle
+  display_set_font(&font_3);
+
+  if(l->line2[0])
+  {
+    display_text(xc - ui_text_width(&font_3, l->line1) / 2, y + 1, (int8 *)l->line1);
+    display_text(xc - ui_text_width(&font_3, l->line2) / 2, y + 17, (int8 *)l->line2);
+  }
+  else
+    display_text(xc - ui_text_width(&font_3, l->line1) / 2, y + 9, (int8 *)l->line1);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_open_channel_menu(PCHANNELSETTINGS settings)
+{
+  uint32 xstart;
+  uint32 xend;
+  
+  //Setup the menu in a separate buffer to be able to slide it onto the screen
+  display_set_screen_buffer(displaybuffertmp);//1
+  //display_set_screen_buffer(displaybuffer1);//1
+
+  //Draw the background in dark grey
+  display_set_fg_color(DARKGREY_COLOR);
+
+  //Fill the background
+  display_fill_rect(settings->menuxpos, CH_MENU_YPOS, CH_MENU_WIDTH, CH_MENU_HEIGHT);
+
+  //Draw the edge in a lighter grey
+  //display_set_fg_color(LIGHTGREY_COLOR);
+  
+    //Set channel color
+  display_set_fg_color(settings->color);
+
+  //Draw the edge
+  display_draw_rect(settings->menuxpos, CH_MENU_YPOS, CH_MENU_WIDTH, CH_MENU_HEIGHT);
+
+  //Line start and end x positions
+  xstart = settings->menuxpos + 8;//14
+  //xend   = settings->menuxpos + CH_MENU_WIDTH - 4;//-4
+  xend   = settings->menuxpos + 164;//+168//-4
+
+  //Three black lines between the settings
+  //display_set_fg_color(BLACK_COLOR);
+    //Draw the edge in a lighter grey
+  display_set_fg_color(LIGHTGREY_COLOR);
+  display_draw_horz_line(CH_MENU_YPOS +  56, xstart, xend); //56
+  display_draw_horz_line(CH_MENU_YPOS + 112, xstart, xend); //112
+  display_draw_horz_line(CH_MENU_YPOS + 168, xstart, xend); //168
+  
+  //Set channel color
+  display_set_fg_color(settings->color);
+  //display_draw_horz_line(CH_MENU_YPOS + 280, xstart, xend); //280
+  display_draw_horz_line(CH_MENU_YPOS + 280, settings->menuxpos, settings->menuxpos + 343); //280 330
+  
+  //One black lines between the sensitivity
+  //display_set_fg_color(BLACK_COLOR);
+    //Set channel color
+  //display_set_fg_color(settings->color);
+  
+    
+  //Set channel color
+  display_set_fg_color(settings->color);
+  //One channel_color lines the settings and sensitivity
+  display_draw_vert_line(settings->menuxpos + 171,CH_MENU_YPOS, CH_MENU_YPOS+279);//171 4 239
+    
+  display_draw_vert_line(settings->menuxpos + 284, CH_MENU_YPOS + 280, CH_MENU_YPOS + CH_MENU_HEIGHT);
+  
+  //display_draw_vert_line(settings->menuxpos + 252,CH_MENU_YPOS+4, CH_MENU_YPOS+279);//252 4 239
+  display_draw_vert_line(settings->menuxpos + 343, CH_MENU_YPOS, CH_MENU_YPOS + CH_MENU_HEIGHT);//343 +4 +279//334 4 279 //252 4 239
+
+  //Main texts in white
+  display_set_fg_color(WHITE_COLOR);
+
+  //Select the font for the texts
+  display_set_font(&font_3);
+  
+  //Display the texts
+  display_text(settings->menuxpos + 15, CH_MENU_YPOS +  10, "Open");    //12
+  display_text(settings->menuxpos + 23, CH_MENU_YPOS +  29, "CH");      //31
+  
+  display_text(settings->menuxpos + 14, CH_MENU_YPOS +  66, "Invert"); //13 72
+  display_text(settings->menuxpos + 23, CH_MENU_YPOS +  85, "CH");     //91
+  
+  
+  display_text(settings->menuxpos + 15, CH_MENU_YPOS + 122, "Coup");    //132
+  display_text(settings->menuxpos + 19, CH_MENU_YPOS + 141, "ling");    //18 151
+  
+  display_text(settings->menuxpos + 15, CH_MENU_YPOS + 178, "V / A");   //192
+  display_text(settings->menuxpos + 12, CH_MENU_YPOS + 197, "mode");    //211
+  
+  display_text(settings->menuxpos + 14, CH_MENU_YPOS + 290, "Probe");   //15 252
+  display_text(settings->menuxpos + 15, CH_MENU_YPOS + 309, "mode");    //271
+  
+  //****************************************************************
+  //display_text(settings->menuxpos + 368, CH_MENU_YPOS + 10, "REF");   
+  //display_text(settings->menuxpos + 363, CH_MENU_YPOS + 25, "mode"); 
+  
+  //display_text(settings->menuxpos + 363, CH_MENU_YPOS + 56, "MATH");   
+  //display_text(settings->menuxpos + 363, CH_MENU_YPOS + 71, "mode");
+  
+  //Draw the edge in a lighter grey
+ // display_set_fg_color(LIGHTGREY_COLOR);// netreba ?
+  //display_set_fg_color(GREY_COLOR);//GREY_COLOR
+  //display_draw_rounded_rect(settings->menuxpos + 350, CH_MENU_YPOS + 6, 60, 40, 3);
+  //display_draw_rounded_rect(settings->menuxpos + 350, CH_MENU_YPOS + 52, 60, 40, 3);//netreba ?
+
+  
+  //clear flag for touch 50% button in channel menu
+  trigger50 = 0;
+
+  //Display the actual settings
+  scope_channel_enable_select(settings);
+  scope_channel_invert_select(settings);
+  scope_channel_coupling_select(settings);
+  scope_channel_VA_select(settings);
+  scope_channel_probe_magnification_select(settings);
+  scope_channel_sensitivity_select(settings);
+  scope_channel_ref_menu_item(settings, 0);
+  scope_channel_math_menu_item(settings, 0);
+  //scope_channel_ref_select(settings);
+
+  //Set source and target for getting it on the actual screen 
+  display_set_source_buffer(displaybuffertmp);//1
+  //display_set_source_buffer(displaybuffer1);//1
+  display_set_screen_buffer((uint16 *)maindisplaybuffer);
+
+  //Slide the image onto the actual screen. The speed factor makes it start fast and end slow, Smaller value makes it slower.
+  display_slide_top_rect_onto_screen(settings->menuxpos, CH_MENU_YPOS, CH_MENU_WIDTH, CH_MENU_HEIGHT, 69906);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_enable_select(PCHANNELSETTINGS settings)
+{
+  //Select the font for the texts
+  display_set_font(&font_3);
+
+  //Set dark grey color for the box behind the not selected text
+  display_set_fg_color(DARKGREY_COLOR);
+  
+  //Show the state (if channel is disabled or enabled)
+  scope_display_slide_button(settings->menuxpos + 98, CH_MENU_YPOS + 18, settings->enable, settings->color);//98 22
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_invert_select(PCHANNELSETTINGS settings)
+{
+  //Select the font for the texts
+  display_set_font(&font_3);
+
+  //Set dark grey color for the box behind the not selected text
+  display_set_fg_color(DARKGREY_COLOR);
+ 
+ //Show the state (if invert is disabled or enabled)
+  scope_display_slide_button(settings->menuxpos + 98, CH_MENU_YPOS + 74, settings->invert, GREEN_COLOR);//82
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_coupling_select(PCHANNELSETTINGS settings)
+{
+  //Select the font for the texts
+  display_set_font(&font_3);
+
+  //Set dark grey color for the box behind the not selected text
+  display_set_fg_color(DARKGREY_COLOR);
+
+  //Check if coupling is dc or ac
+  if(settings->coupling == 0)
+  {
+    //DC so dark grey box behind ac text
+    display_fill_rect(settings->menuxpos + 130, CH_MENU_YPOS + 129, 32, 22);//139
+    display_set_fg_color(GREY_COLOR);//GREY_COLOR
+    display_draw_rounded_rect(settings->menuxpos + 130, CH_MENU_YPOS + 129, 32, 22, 2);
+  }
+  else
+  {
+    //AC so dark grey box behind dc text
+    display_fill_rect(settings->menuxpos + 78, CH_MENU_YPOS + 129, 32, 22);//139
+    display_set_fg_color(GREY_COLOR);//GREY_COLOR
+    display_draw_rounded_rect(settings->menuxpos + 78, CH_MENU_YPOS + 129, 32, 22, 2);
+  }
+
+  //Set channel color for the box behind the selected text
+  display_set_fg_color(settings->color);
+
+  //Check if coupling is dc or ac
+  if(settings->coupling == 0)
+  {
+    //DC so channel color box behind dc text
+    display_fill_rounded_rect(settings->menuxpos + 78, CH_MENU_YPOS + 129, 32, 22, 2);
+  }
+  else
+  {
+    //AC so channel color box behind ac text
+    display_fill_rounded_rect(settings->menuxpos + 130, CH_MENU_YPOS + 129, 32, 22, 2);
+  }
+
+  //Check if coupling is dc or ac
+  if(settings->coupling == 0)
+  {
+    //DC so black DC text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //AC so white or grey DC text
+    if(scopesettings.waveviewmode)
+    {  
+      //Grey auto text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+    else
+    {
+      //White auto text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+  }
+
+  //Display the DC text
+  display_text(settings->menuxpos + 85, CH_MENU_YPOS + 132, "DC");//145
+
+  //Check if coupling is DC or AC
+  if(settings->coupling == 0)
+  {
+    //DC so white or grey AC text
+    if(scopesettings.waveviewmode)
+    {  
+      //Grey auto text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+    else
+    {
+      //White auto text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+  }
+  else
+  {
+    //AC so black AC text
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the off text
+  display_text(settings->menuxpos + 137, CH_MENU_YPOS + 132, "AC");//145
+}
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_VA_select(PCHANNELSETTINGS settings)
+{
+  //Select the font for the texts
+  display_set_font(&font_3);
+
+  //Set dark grey color for the box behind the not selected text
+  display_set_fg_color(DARKGREY_COLOR);
+
+  //Check if measures is V or A
+  if(settings->V_A == 0)
+  {
+    //V so dark grey box behind A text
+    display_fill_rect(settings->menuxpos + 130, CH_MENU_YPOS + 185, 32, 22);//199
+    display_set_fg_color(GREY_COLOR);//GREY_COLOR
+    display_draw_rounded_rect(settings->menuxpos + 130, CH_MENU_YPOS + 185, 32, 22, 2);
+  }
+  else
+  {
+    //A so dark grey box behind V text
+    display_fill_rect(settings->menuxpos + 78, CH_MENU_YPOS + 185, 32, 22);
+    display_set_fg_color(GREY_COLOR);//GREY_COLOR
+    display_draw_rounded_rect(settings->menuxpos + 78, CH_MENU_YPOS + 185, 32, 22, 2);
+  }
+
+  //Set channel color for the box behind the selected text
+  display_set_fg_color(settings->color);
+
+  //Check if measures is V or A
+  if(settings->V_A == 0)
+  {
+    //V so channel color box behind V text
+    display_fill_rounded_rect(settings->menuxpos + 78, CH_MENU_YPOS + 185, 32, 22, 2);
+  }
+  else
+  {
+    //A so channel color box behind A text
+    display_fill_rounded_rect(settings->menuxpos + 130, CH_MENU_YPOS + 185, 32, 22, 2);
+  }
+
+  //Check if measures is V or A
+  if(settings->V_A == 0)
+  {
+    //V so black V text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //V so white or grey A text
+    if(scopesettings.waveviewmode)
+    {  
+      //Grey text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+    else
+    {
+      //White text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+  }
+
+  //Display the V text
+  display_text(settings->menuxpos + 90, CH_MENU_YPOS + 188, "V");//85 202
+
+  //Check if measures is V or A
+  if(settings->V_A == 0)
+  {
+    //V so white or grey A text
+    if(scopesettings.waveviewmode)
+    {  
+      //Grey text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+    else
+    {
+      //White auto text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+  }
+  else
+  {
+    //A so black A text
+    display_set_fg_color(BLACK_COLOR);
+  }
+
+  //Display the off text
+  display_text(settings->menuxpos + 142, CH_MENU_YPOS + 188, "A");//137 202
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_probe_magnification_select(PCHANNELSETTINGS settings)
+{
+  //Select the font for the texts
+  display_set_font(&font_3);
+
+  //Set dark grey color for the boxes behind the not selected texts
+  display_set_fg_color(DARKGREY_COLOR);
+
+  //dark grey 0.5-1-10-20-50-100-1000 magnification
+  display_fill_rect(settings->menuxpos + 67,  CH_MENU_YPOS + 286, 213, 40);//72 250
+  
+  //Set channel color for the box behind the selected text
+  display_set_fg_color(settings->color);
+
+  //Check if which magnification to highlight
+  switch(settings->magnification)
+  {
+    case 0:
+      //Highlight times 0.5 magnification //0
+      display_fill_rounded_rect(settings->menuxpos + 67, CH_MENU_YPOS + 286, 25, 40, 2);//72 250
+      break;
+
+    case 1:
+      //Highlight times 1 magnification    //1
+      display_fill_rounded_rect(settings->menuxpos + 97, CH_MENU_YPOS + 286, 25, 40, 2);//102
+      break;
+      
+    case 2:
+      //Highlight times 10 magnification     //0 77
+      display_fill_rounded_rect(settings->menuxpos + 127, CH_MENU_YPOS + 286, 25, 40, 2);//132
+      break;
+
+    case 3:
+      //Highlight times 10 magnification    //1 107
+      display_fill_rounded_rect(settings->menuxpos + 157, CH_MENU_YPOS + 286, 25, 40, 2);//162
+      break;  
+   
+    case 4:
+      //Highlight times 100 magnification   //default   137
+      display_fill_rounded_rect(settings->menuxpos + 187, CH_MENU_YPOS + 286, 25, 40, 2);//192
+      break;
+      
+    case 5:
+      //Highlight times 500 magnification   
+      display_fill_rounded_rect(settings->menuxpos + 217, CH_MENU_YPOS + 286, 25, 40, 2);//222
+      break;
+      
+    case 6:
+      //Highlight times 1000 magnification  
+      display_fill_rounded_rect(settings->menuxpos + 249, CH_MENU_YPOS + 286, 31, 40, 2);//252
+      break;
+      
+      default: break;
+  }
+  
+  //--------------------------------------------------------------------
+   //Check if magnification is 0.5X
+  if(settings->magnification == 0)
+  {
+    //Yes so black 0.5X text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //No so white or grey 0.5 text
+    if(scopesettings.waveviewmode)
+    {  
+      //Grey auto text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+    else
+    {
+      //White auto text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+  }
+
+  //Display the 0.5X text
+  display_text(settings->menuxpos + 71, CH_MENU_YPOS + 290, "0.5"); //71 252
+  display_text(settings->menuxpos + 75, CH_MENU_YPOS + 307, "X");   //75 271
+  //--------------------------------------------------------------------
+ //Check if magnification is 1x
+  if(settings->magnification == 1)
+  {
+    //Yes so black 1X text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //No so white or grey 1 text
+    if(scopesettings.waveviewmode)
+    {  
+      //Grey auto text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+    else
+    {
+      //White auto text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+  }
+
+  //Display the 1X text
+  display_text(settings->menuxpos + 106, CH_MENU_YPOS + 290, "1");//+27
+  display_text(settings->menuxpos + 105, CH_MENU_YPOS + 307, "X");// +31
+   
+  //--------------------------------------------------------------------
+  //Check if magnification is 10x
+  if(settings->magnification == 2)  //0
+  {
+    //Yes so black 10X text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //No so white or grey 10X text
+    if(scopesettings.waveviewmode)
+    {  
+      //Grey auto text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+    else
+    {
+      //White auto text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+  }
+
+  //Display the 10X text
+  display_text(settings->menuxpos + 133, CH_MENU_YPOS + 290, "10");// +27 na 10x
+  display_text(settings->menuxpos + 135, CH_MENU_YPOS + 307, "X");// +31 na x10
+  //--------------------------------------------------------------------
+  //Check if magnification is 20x
+  if(settings->magnification == 3)  //1
+  {
+    //Yes so black 20X text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //No so white or grey 20X text
+    if(scopesettings.waveviewmode)
+    {  
+      //Grey auto text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+    else
+    {
+      //White auto text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+  }
+
+  //Display the 20X text
+  display_text(settings->menuxpos + 163, CH_MENU_YPOS + 290, "20");// +30 na x100
+  display_text(settings->menuxpos + 165, CH_MENU_YPOS + 307, "X");//  +34 na x100
+  //--------------------------------------------------------------------
+  //Check if magnification is 50x
+  if(settings->magnification == 4)  //1
+  {
+    //Yes so black 50X text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //No so white or grey 50X text
+    if(scopesettings.waveviewmode)
+    {  
+      //Grey auto text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+    else
+    {
+      //White auto text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+  }
+
+  //Display the 50X text
+  display_text(settings->menuxpos + 193, CH_MENU_YPOS + 290, "50");// +30 na x100
+  display_text(settings->menuxpos + 195, CH_MENU_YPOS + 307, "X");//  +34 na x100
+  //--------------------------------------------------------------------
+  //Check if magnification is 100x
+  if(settings->magnification == 5)
+  {
+    //Yes so black 100X text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //No so white or grey 100X text
+    if(scopesettings.waveviewmode)
+    {  
+      //Grey auto text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+    else
+    {
+      //White auto text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+  }
+
+  //Display the 100X text
+  display_text(settings->menuxpos + 219, CH_MENU_YPOS + 290, "100");//194
+  display_text(settings->menuxpos + 225, CH_MENU_YPOS + 307, "X");//200
+  //--------------------------------------------------------------------
+  /*
+  //Check if magnification is 500x
+  if(settings->magnification == 5)
+  {
+    //Yes so black 500X text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //No so white or grey 500X text
+    if(scopesettings.waveviewmode)
+    {  
+      //Grey auto text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+    else
+    {
+      //White auto text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+  }
+
+  //Display the 500X text
+  display_text(settings->menuxpos + 224, CH_MENU_YPOS + 252, "500");
+  display_text(settings->menuxpos + 230, CH_MENU_YPOS + 271, "X");
+   */
+  //--------------------------------------------------------------------
+  //Check if magnification is 1000x
+  if(settings->magnification == 6)  //1
+  {
+    //Yes so black 1000X text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //No so white or grey 1000X text
+    if(scopesettings.waveviewmode)
+    {  
+      //Grey auto text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+    else
+    {
+      //White auto text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+  }
+
+  //Display the 1000X text
+  display_text(settings->menuxpos + 250, CH_MENU_YPOS + 290, "1000");//257 1k
+  display_text(settings->menuxpos + 260, CH_MENU_YPOS + 307, "X");
+//******************************************************************************
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_sensitivity_select(PCHANNELSETTINGS settings)
+{      
+  uint32 i,j,x,y;
+  
+  //Clear the boxes for the not selected items
+  for(i=0;i<7;i++)//12 //7
+  {
+    if (i<6) {x = 178;j=i;} else {x = 261;j=i-6;}//178 260 -6//<4 177*258
+    //y = ((i & 7) * 46) + 3;    //3 *56+8
+    y = (j * 46) + 6;    //3 *56+8
+    
+    if(i == (6 - settings->displayvoltperdiv))
+        //Set channel color for the box behind the selected text
+        display_set_fg_color(settings->color);
+    else   
+        //Set dark grey color for the boxes behind the not selected texts
+        display_set_fg_color(DARKGREY_COLOR); 
+    
+    display_fill_rounded_rect(settings->menuxpos + x, CH_MENU_YPOS + y, 76, 40, 3);//70*40 70*48 70*22 48*22
+    
+    display_set_fg_color(GREY_COLOR);//GREY_COLOR
+    display_draw_rounded_rect(settings->menuxpos + x, CH_MENU_YPOS + y, 76, 40, 3);
+  }
+
+  //Select the font for the texts
+  display_set_font(&font_3);
+  
+  for(i=0;i<7;i++)//12//7
+  {
+    //y = ((i & 3) * 56) + 19; //*56 +19
+    
+    if(i == (6 - settings->displayvoltperdiv))
+        //Set channel color for the box behind the selected text
+        display_set_fg_color(BLACK_COLOR);
+    else   
+        //Set dark grey color for the boxes behind the not selected texts
+        display_set_fg_color(WHITE_COLOR); 
+
+    //Calculate the position of this text
+    x = volt_div_texts_x_offsets[settings->magnification][6-i]+3;//11-i
+    if (i<6) {j=i;} else {j=i-6;}
+    y = (j * 46) + 17;//*56 +20
+
+    //Check if measures is V or A
+    //Display the text from the table
+    if(settings->V_A == 0)
+        display_text(settings->menuxpos + x, CH_MENU_YPOS + y,  (int8 *)volt_div_texts[settings->magnification][6-i]);//11-i //6-i
+    else
+        display_text(settings->menuxpos + x, CH_MENU_YPOS + y,  (int8 *)ampere_div_texts[settings->magnification][6-i]);
+  }
+  //********************************************************
+  if(trigger50)
+    {
+      //Set channel color for the box behind the selected text
+      display_set_fg_color(settings->color);
+      display_fill_rounded_rect(settings->menuxpos + 291, CH_MENU_YPOS + 295, 45, 22, 2);//290 295 //270 185  //270 199 45 22
+      //Texts in black
+      display_set_fg_color(BLACK_COLOR);
+      //display_text(settings->menuxpos + 283, CH_MENU_YPOS + 188, "50%");//283 188 //283 202
+    }
+    else      
+    {
+    //Set channel color rounded the box the selected active trigger channel 
+      if((scopesettings.triggerchannel == 0)&&(settings->color == CHANNEL1_COLOR)) display_set_fg_color(CHANNEL1_COLOR);
+      else if((scopesettings.triggerchannel == 1)&&(settings->color == CHANNEL2_COLOR)) display_set_fg_color(CHANNEL2_COLOR);
+              else display_set_fg_color(GREY_COLOR);//GREY_COLOR
+      display_draw_rounded_rect(settings->menuxpos + 291, CH_MENU_YPOS + 295, 45, 22, 2);//270 185 //270 199 45 22
+      //Texts in white
+      display_set_fg_color(WHITE_COLOR);  
+    }
+  
+  display_text(settings->menuxpos + 303, CH_MENU_YPOS + 298, "50%");//283 188  //283 202
+  
+  //display_text(settings->menuxpos + 250, CH_MENU_YPOS + 290, "1000");//257 1k
+  //display_text(settings->menuxpos + 260, CH_MENU_YPOS + 307, "X");
+  
+   // display_draw_vert_line(settings->menuxpos + 284, CH_MENU_YPOS + 280, CH_MENU_YPOS + CH_MENU_HEIGHT);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_ref_menu_item(PCHANNELSETTINGS settings, int mode)//set
+{
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Active - Set color based on channel color for the box behind the selected text
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF1_1_COLOR); else display_set_fg_color(REF1_2_COLOR);
+    display_set_fg_color(settings->color);
+  }
+
+  //Draw the background
+  //display_fill_rounded_rect(159, 410, 226, 38, 3);//401 36
+  
+  display_fill_rounded_rect(settings->menuxpos + 350, CH_MENU_YPOS + 6, 60, 40, 3);
+  
+  //display_fill_rounded_rect(settings->menuxpos + 350, CH_MENU_YPOS + 52, 60, 40, 3);
+  
+  //Draw the edge in a lighter grey
+  display_set_fg_color(LIGHTGREY_COLOR);
+  //display_set_fg_color(GREY_COLOR);//GREY_COLOR
+  display_draw_rounded_rect(settings->menuxpos + 350, CH_MENU_YPOS + 6, 60, 40, 3);
+  //display_draw_rounded_rect(settings->menuxpos + 350, CH_MENU_YPOS + 52, 60, 40, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    display_set_bg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Active so black foreground and yellow background
+    display_set_fg_color(BLACK_COLOR);
+    display_set_bg_color(settings->color);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(settings->menuxpos + 368, CH_MENU_YPOS + 10, "REF");   
+  display_text(settings->menuxpos + 363, CH_MENU_YPOS + 25, "menu"); 
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_open_ref_menu(PCHANNELSETTINGS settings)
+//void scope_channel_open_ref_menu(PCHANNELSETTINGS settings, PCHANNELSETTINGS REFsettings)
+{
+//  uint32 xend;
+  
+  
+  //Setup the menu in a separate buffer to be able to slide it onto the screen
+  display_set_screen_buffer(displaybuffertmp);//1
+  //display_set_screen_buffer(displaybuffer2);//1
+
+  //Draw the background in dark grey
+  display_set_fg_color(DARKGREY_COLOR);
+
+  //Fill the background
+  display_fill_rect(settings->menuxpos + CH_REF_MENU_XPOS, CH_REF_MENU_YPOS, CH_REF_MENU_WIDTH, CH_REF_MENU_HEIGHT);
+
+  //Draw the edge in a lighter grey
+  display_set_fg_color(GREY_COLOR);
+  
+  //Set channel color
+  //display_set_fg_color(settings->color);
+
+  //Draw the edge
+  display_draw_rect(settings->menuxpos + CH_REF_MENU_XPOS, CH_REF_MENU_YPOS, CH_REF_MENU_WIDTH, CH_REF_MENU_HEIGHT);
+  
+  //display_set_bg_color(DARKGREY_COLOR);
+  //display_set_fg_color(YELLOW_COLOR);
+
+  //display_copy_icon_use_colors(Right_drop_menu_icon, xstart, CH_REF_MENU_YPOS+186, 24, 24);
+  //display_copy_icon_use_colors(Right_drop_menu_icon1, xstart, CH_REF_MENU_YPOS+216, 24, 24);
+  //display_copy_icon_use_colors(Generator_menu_icon, xstart, CH_REF_MENU_YPOS+246, 24, 24);
+  //display_copy_icon_use_colors(Generator_menu_icon1, xstart, CH_REF_MENU_YPOS+276, 24, 24);
+  
+    //**********************************************************
+  
+  //tu nakopirovat nastavenie z ref channel.enable do scopesettings.ref1 podla otvoreneho kanala 1alebo 2
+  
+ /*
+   if(settings->color == CHANNEL1_COLOR)  
+  {
+    scopesettings.ref1 = scopesettings.ch1_ref1.enable;
+    scopesettings.ref2 = scopesettings.ch1_ref2.enable;
+    scopesettings.ref3 = scopesettings.ch1_ref3.enable;
+    scopesettings.ref4 = scopesettings.ch1_ref4.enable;
+  }
+  else 
+  {
+    scopesettings.ref1 = scopesettings.ch2_ref1.enable;
+    scopesettings.ref2 = scopesettings.ch2_ref2.enable;
+    scopesettings.ref3 = scopesettings.ch2_ref3.enable;
+    scopesettings.ref4 = scopesettings.ch2_ref4.enable;
+  }
+  */
+  
+  scope_channel_ref_select(settings);
+  //scope_channel_ref_select(settings, REFsettings);
+  
+  scope_channel_COPYtoREF1_item(settings, 0);
+  scope_channel_COPYtoREF2_item(settings, 0);
+  scope_channel_COPYtoREF3_item(settings, 0);
+  scope_channel_COPYtoREF4_item(settings, 0);
+  scope_channel_CLEAR_REF_ALL_item(settings, 0);
+  
+  scope_channel_LOADtoREF1_item(settings, 0);
+  scope_channel_LOADtoREF2_item(settings, 0);
+  scope_channel_LOADtoREF3_item(settings, 0);
+  scope_channel_LOADtoREF4_item(settings, 0);
+  scope_channel_LOAD_REF_ALL_item(settings, 0);
+  
+  scope_channel_SAVE_REF1_item(settings, 0);
+  scope_channel_SAVE_REF2_item(settings, 0);
+  scope_channel_SAVE_REF3_item(settings, 0);
+  scope_channel_SAVE_REF4_item(settings, 0);
+  scope_channel_SAVE_REF_ALL_item(settings, 0);
+  
+  //**********************************************************
+  
+  //Set source and target for getting it on the actual screen 
+  display_set_source_buffer(displaybuffertmp);//1
+  //display_set_source_buffer(displaybuffer2);//1
+  display_set_screen_buffer((uint16 *)maindisplaybuffer);
+
+  //Slide the image onto the actual screen. The speed factor makes it start fast and end slow, Smaller value makes it slower.
+  display_slide_left_rect_onto_screen(settings->menuxpos + CH_REF_MENU_XPOS, CH_REF_MENU_YPOS, CH_REF_MENU_WIDTH, CH_REF_MENU_HEIGHT, 61000);
+    
+}
+
+void scope_channel_ref_select(PCHANNELSETTINGS settings)
+//void scope_channel_ref_select(PCHANNELSETTINGS settings, PCHANNELSETTINGS REFsettings)
+{  
+//  PREFCHANNELSETTINGS REFsettings;
+  uint32 xstart;
+//  uint32 xend;
+//  uint32 select;
+  
+  xstart = settings->menuxpos + CH_REF_MENU_XPOS + 6;
+  //uint8 r=6;
+
+ //-----------------------------------------------------------------------------
+  
+  if(((scopesettings.ref1)&&(settings->color == CHANNEL1_COLOR))||((scopesettings.ref5)&&(settings->color == CHANNEL2_COLOR))) //&scopesettings.channel2 if(scopesettings.triggerchannel == 0)
+    { 
+      //Set color based on channel color for the box behind the selected text
+      if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref1.color); else display_set_fg_color(scopesettings.ch_ref5.color); 
+      //display_set_fg_color(scopesettings.ch_ref1.color); 
+      //display_set_fg_color(REF1_COLOR);
+      
+    
+      //Draw the background in dark grey
+      display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 6, 60, 40, 3);   
+      //Draw the edge in a lighter grey
+      display_set_fg_color(LIGHTGREY_COLOR);
+      display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 6, 60, 40, 3);
+    }
+    else      
+    {
+      display_set_fg_color(DARKGREY_COLOR);//GREY_COLOR
+      display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 6, 60, 40, 3);
+      display_set_fg_color(GREY_COLOR);//GREY_COLOR
+      display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 6, 60, 40, 3);
+    }
+  
+    //Texts in white
+    display_set_fg_color(WHITE_COLOR);
+    if(settings->color == CHANNEL1_COLOR) display_text(xstart+13, CH_REF_MENU_YPOS+18, "REF 1");
+      else display_text(xstart+13, CH_REF_MENU_YPOS+18, "REF 5");
+    
+  if(((scopesettings.ref2)&&(settings->color == CHANNEL1_COLOR))||((scopesettings.ref6)&&(settings->color == CHANNEL2_COLOR)))//if(scopesettings.ch_ref2.enable)
+    { 
+      //Set color based on channel color for the box behind the selected text
+      if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref2.color); else display_set_fg_color(scopesettings.ch_ref6.color); 
+      //display_set_fg_color(scopesettings.ch_ref2.color); 
+      //display_set_fg_color(REF2_COLOR);
+      
+      //Draw the background in dark grey
+      display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 52, 60, 40, 3);   
+      //Draw the edge in a lighter grey
+      display_set_fg_color(LIGHTGREY_COLOR);
+      display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 52, 60, 40, 3);
+    }
+    else      
+    {
+      display_set_fg_color(DARKGREY_COLOR);//GREY_COLOR
+      display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 52, 60, 40, 3);
+      display_set_fg_color(GREY_COLOR);//GREY_COLOR
+      display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 52, 60, 40, 3);
+    }
+  
+    //Texts in white
+    display_set_fg_color(WHITE_COLOR);
+    if(settings->color == CHANNEL1_COLOR) display_text(xstart+13, CH_REF_MENU_YPOS+64, "REF 2");
+      else display_text(xstart+13, CH_REF_MENU_YPOS+64, "REF 6");
+    //display_text(xstart+13, CH_REF_MENU_YPOS+64, "REF 2");
+    
+  if(((scopesettings.ref3)&&(settings->color == CHANNEL1_COLOR))||((scopesettings.ref7)&&(settings->color == CHANNEL2_COLOR)))//if(scopesettings.ch_ref3.enable)
+    { 
+      //Set color based on channel color for the box behind the selected text
+      //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF3_1_COLOR); else display_set_fg_color(REF3_2_COLOR); 
+      if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref3.color); else display_set_fg_color(scopesettings.ch_ref7.color); 
+      //display_set_fg_color(scopesettings.ch_ref3.color); 
+      //display_set_fg_color(REF3_COLOR);
+      
+      //Draw the background in dark grey
+      display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 98, 60, 40, 3);   
+      //Draw the edge in a lighter grey
+      display_set_fg_color(LIGHTGREY_COLOR);
+      display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 98, 60, 40, 3);
+    }
+    else      
+    {
+      display_set_fg_color(DARKGREY_COLOR);//GREY_COLOR
+      display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 98, 60, 40, 3);
+      display_set_fg_color(GREY_COLOR);//GREY_COLOR
+      display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 98, 60, 40, 3);
+    }
+  
+    //Texts in white
+    display_set_fg_color(WHITE_COLOR);
+    if(settings->color == CHANNEL1_COLOR) display_text(xstart+13, CH_REF_MENU_YPOS+110, "REF 3");
+      else display_text(xstart+13, CH_REF_MENU_YPOS+110, "REF 7");
+    //display_text(xstart+13, CH_REF_MENU_YPOS+110, "REF 3");
+    
+  if(((scopesettings.ref4)&&(settings->color == CHANNEL1_COLOR))||((scopesettings.ref8)&&(settings->color == CHANNEL2_COLOR)))//if(scopesettings.ch_ref4.enable)
+    { 
+      //Set color based on channel color for the box behind the selected text
+      //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF4_1_COLOR); else display_set_fg_color(REF4_2_COLOR); 
+      if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref4.color); else display_set_fg_color(scopesettings.ch_ref8.color); 
+      //display_set_fg_color(scopesettings.ch_ref4.color); 
+      //display_set_fg_color(REF4_COLOR);
+      
+      //Draw the background in dark grey
+      display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 144, 60, 40, 3);   
+      //Draw the edge in a lighter grey
+      display_set_fg_color(LIGHTGREY_COLOR);
+      display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 144, 60, 40, 3);
+    }
+    else      
+    {
+      display_set_fg_color(DARKGREY_COLOR);//GREY_COLOR
+      display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 144, 60, 40, 3);
+      display_set_fg_color(GREY_COLOR);//GREY_COLOR
+      display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 144, 60, 40, 3);
+    }
+  
+    //Texts in white
+    display_set_fg_color(WHITE_COLOR);
+    if(settings->color == CHANNEL1_COLOR) display_text(xstart+13, CH_REF_MENU_YPOS+156, "REF 4");
+      else display_text(xstart+13, CH_REF_MENU_YPOS+156, "REF 8");
+    //display_text(xstart+13, CH_REF_MENU_YPOS+156, "REF 4");
+    
+    if(((settings->color == CHANNEL1_COLOR)&&((scopesettings.ref1)||(scopesettings.ref2)||(scopesettings.ref3)||(scopesettings.ref4)))||
+      ((settings->color == CHANNEL2_COLOR)&&((scopesettings.ref5)||(scopesettings.ref6)||(scopesettings.ref7)||(scopesettings.ref8))))
+    { 
+      display_set_fg_color(DARKGREY_COLOR);//GREY_COLOR
+      display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 190, 60, 40, 3);
+      display_set_fg_color(GREY_COLOR);//GREY_COLOR
+      display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 190, 60, 40, 3);
+      //Texts in white
+      //display_set_fg_color(WHITE_COLOR);
+    }
+    else      
+    {
+      //Set red color for the box behind the selected text
+      //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF4_1_COLOR); else display_set_fg_color(REF4_2_COLOR); 
+      display_set_fg_color(RED_COLOR);
+      //Draw the background in red
+      display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 190, 60, 40, 3);   
+      //Draw the edge in a lighter grey
+      display_set_fg_color(LIGHTGREY_COLOR);
+      display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 190, 60, 40, 3);
+      //Texts in black
+      //display_set_fg_color(BLACK_COLOR);
+    }
+  
+     
+  //display_set_fg_color(BLACK_COLOR);
+  //display_text(xstart + 18, CH_MATH_MENU_YPOS + 202, "OFF");
+  
+    //Texts in white
+    display_set_fg_color(WHITE_COLOR);
+    display_text(xstart+18, CH_REF_MENU_YPOS+194, "REF");//13 156
+    display_text(xstart+21, CH_REF_MENU_YPOS+209, "Off");//13 156
+    
+    //-----------------------------------------------------------------------------
+    
+    
+}//end
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_COPYtoREF1_item(PCHANNELSETTINGS settings, int mode)//set
+{
+  uint32 xstart;
+  xstart = settings->menuxpos + CH_REF_MENU_XPOS + 74;//+6//6+68
+  
+  //Check if inactive or active
+  if((mode == 0)||(mode == 2))
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active - Set color based on channel color for the box behind the selected text
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref1.color); else display_set_fg_color(scopesettings.ch_ref5.color);
+    //display_set_fg_color(scopesettings.ch_ref1.color);
+    //display_set_fg_color(REF1_COLOR);
+  }
+
+  //Draw the background
+  //Draw the background in dark grey
+  //display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 6, 60, 40, 3);
+  //display_fill_rounded_rect(xstart+68, CH_REF_MENU_YPOS + 52, 60, 40, 3);
+  
+  //Draw the edge in a lighter grey
+  //display_set_fg_color(GREY_COLOR);
+  display_set_fg_color(MAGENTA_COLOR);
+  display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 6, 60, 40, 3);
+  //display_draw_rounded_rect(xstart+68, CH_REF_MENU_YPOS + 52, 60, 40, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    //display_set_bg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active so black foreground and yellow background
+    display_set_fg_color(BLACK_COLOR);
+    //display_set_bg_color(settings->color);
+  }
+  else if(mode == 2)
+  {
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref1.color); else display_set_fg_color(scopesettings.ch_ref5.color);
+    //display_set_fg_color(scopesettings.ch_ref1.color);
+    //display_set_fg_color(REF1_COLOR);
+  }
+  
+  //Display the text
+  display_set_font(&font_3);
+  if(settings->color == CHANNEL1_COLOR) { display_text(xstart + 10, CH_REF_MENU_YPOS + 10, "CH1 to"); display_text(xstart + 13, CH_REF_MENU_YPOS + 25, "REF 1");}
+  else { display_text(xstart + 10, CH_REF_MENU_YPOS + 10, "CH2 to"); display_text(xstart + 13, CH_REF_MENU_YPOS + 25, "REF 5");}
+  //if(settings->color == CHANNEL1_COLOR) display_text(xstart + 10, CH_REF_MENU_YPOS + 10, "CH1 to");//+78
+  //else display_text(xstart + 10, CH_REF_MENU_YPOS + 10, "CH2 to");
+  //display_text(xstart + 13, CH_REF_MENU_YPOS + 25, "REF 1");//+81
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_COPYtoREF2_item(PCHANNELSETTINGS settings, int mode)//set
+{
+  uint32 xstart;
+  xstart = settings->menuxpos + CH_REF_MENU_XPOS + 74;
+  
+  //Check if inactive or active
+  if((mode == 0)||(mode == 2))
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active - Set color based on channel color for the box behind the selected text
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF2_1_COLOR); else display_set_fg_color(REF2_2_COLOR);
+    //display_set_fg_color(scopesettings.ch_ref2.color); 
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref2.color); else display_set_fg_color(scopesettings.ch_ref6.color);
+    //display_set_fg_color(REF2_COLOR);
+  }
+
+  //Draw the background
+  //Draw the background in dark grey
+  //display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 52, 60, 40, 3);
+  
+  //Draw the edge in a lighter grey
+  display_set_fg_color(MAGENTA_COLOR);
+  display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 52, 60, 40, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    //display_set_bg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active so black foreground and yellow background
+    display_set_fg_color(BLACK_COLOR);
+    //display_set_bg_color(settings->color);
+  }
+  else if(mode == 2)
+  {
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF2_1_COLOR); else display_set_fg_color(REF2_2_COLOR);
+    //display_set_fg_color(scopesettings.ch_ref2.color); 
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref2.color); else display_set_fg_color(scopesettings.ch_ref6.color);
+    //display_set_fg_color(REF2_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  if(settings->color == CHANNEL1_COLOR) { display_text(xstart + 10, CH_REF_MENU_YPOS + 56, "CH1 to"); display_text(xstart + 13, CH_REF_MENU_YPOS + 71, "REF 2");}
+  else { display_text(xstart + 10, CH_REF_MENU_YPOS + 56, "CH2 to"); display_text(xstart + 13, CH_REF_MENU_YPOS + 71, "REF 6");}
+  
+  //if(settings->color == CHANNEL1_COLOR) display_text(xstart + 10, CH_REF_MENU_YPOS + 56, "CH1 to");
+  //else display_text(xstart + 10, CH_REF_MENU_YPOS + 56, "CH2 to");
+  //display_text(xstart + 13, CH_REF_MENU_YPOS + 71, "REF 2");//25
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_COPYtoREF3_item(PCHANNELSETTINGS settings, int mode)//set
+{
+  uint32 xstart;
+  xstart = settings->menuxpos + CH_REF_MENU_XPOS + 74;
+  
+  //Check if inactive or active
+  if((mode == 0)||(mode == 2))
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active - Set color based on channel color for the box behind the selected text
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF3_1_COLOR); else display_set_fg_color(REF3_2_COLOR);
+    //display_set_fg_color(scopesettings.ch_ref3.color); 
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref3.color); else display_set_fg_color(scopesettings.ch_ref7.color);
+    //display_set_fg_color(REF3_COLOR);
+  }
+
+  //Draw the background
+  //Draw the background in dark grey
+  //display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 98, 60, 40, 3);
+  
+  //Draw the edge in a lighter grey
+  display_set_fg_color(MAGENTA_COLOR);
+  display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 98, 60, 40, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    //display_set_bg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active so black foreground and yellow background
+    display_set_fg_color(BLACK_COLOR);
+    //display_set_bg_color(settings->color);
+  }
+  else if(mode == 2)
+  {
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF3_1_COLOR); else display_set_fg_color(REF3_2_COLOR);
+    //display_set_fg_color(scopesettings.ch_ref3.color); 
+    //display_set_fg_color(REF3_COLOR);
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref3.color); else display_set_fg_color(scopesettings.ch_ref7.color);
+  }
+  
+  //Display the text
+  display_set_font(&font_3);
+  if(settings->color == CHANNEL1_COLOR) { display_text(xstart + 10, CH_REF_MENU_YPOS + 102, "CH1 to"); display_text(xstart + 13, CH_REF_MENU_YPOS + 117, "REF 3");}
+  else { display_text(xstart + 10, CH_REF_MENU_YPOS + 102, "CH2 to"); display_text(xstart + 13, CH_REF_MENU_YPOS + 117, "REF 7");}
+  
+  //if(settings->color == CHANNEL1_COLOR) display_text(xstart + 10, CH_REF_MENU_YPOS + 102, "CH1 to");
+  //else display_text(xstart + 10, CH_REF_MENU_YPOS + 102, "CH2 to");//56
+  //display_text(xstart + 13, CH_REF_MENU_YPOS + 117, "REF 3");//25
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_COPYtoREF4_item(PCHANNELSETTINGS settings, int mode)//set
+{
+  uint32 xstart;
+  xstart = settings->menuxpos + CH_REF_MENU_XPOS + 74;
+  
+  //Check if inactive or active
+  if((mode == 0)||(mode == 2))
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active - Set color based on channel color for the box behind the selected text
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF4_1_COLOR); else display_set_fg_color(REF4_2_COLOR);
+    //display_set_fg_color(scopesettings.ch_ref4.color); 
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref4.color); else display_set_fg_color(scopesettings.ch_ref8.color);
+    //display_set_fg_color(REF4_COLOR);
+  }
+
+  //Draw the background
+  //Draw the background in dark grey
+  //display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 144, 60, 40, 3);
+  
+  //Draw the edge in a lighter grey
+  display_set_fg_color(MAGENTA_COLOR);
+  display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 144, 60, 40, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    //display_set_bg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active so black foreground and yellow background
+    display_set_fg_color(BLACK_COLOR);
+    //display_set_bg_color(settings->color);
+  }
+  else if(mode == 2)
+  {
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF4_1_COLOR); else display_set_fg_color(REF4_2_COLOR);
+    //display_set_fg_color(scopesettings.ch_ref4.color);
+    //display_set_fg_color(REF4_COLOR);
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref4.color); else display_set_fg_color(scopesettings.ch_ref8.color);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  if(settings->color == CHANNEL1_COLOR) { display_text(xstart + 10, CH_REF_MENU_YPOS + 148, "CH1 to"); display_text(xstart + 13, CH_REF_MENU_YPOS + 163, "REF 4");}
+  else { display_text(xstart + 10, CH_REF_MENU_YPOS + 148, "CH2 to"); display_text(xstart + 13, CH_REF_MENU_YPOS + 163, "REF 8");}
+  
+  //if(settings->color == CHANNEL1_COLOR) display_text(xstart + 10, CH_REF_MENU_YPOS + 148, "CH1 to");
+  //else display_text(xstart + 10, CH_REF_MENU_YPOS + 148, "CH2 to");
+  //display_text(xstart + 13, CH_REF_MENU_YPOS + 163, "REF 4");//25
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_CLEAR_REF_ALL_item(PCHANNELSETTINGS settings, int mode)//set
+{
+  uint32 xstart;
+  xstart = settings->menuxpos + CH_REF_MENU_XPOS + 74;
+  
+  //Check if inactive or active
+  if((mode == 0)||(mode == 2))
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active - Set color based on channel color for the box behind the selected text
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF4_1_COLOR); else display_set_fg_color(REF4_2_COLOR);
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+    
+  }
+
+  //Draw the background
+  //Draw the background in dark grey
+  //display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 190, 60, 40, 3);
+  
+  //Draw the edge in a grey
+  display_set_fg_color(GREY_COLOR);
+  display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 190, 60, 40, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    //display_set_bg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active so black foreground and yellow background
+    display_set_fg_color(BLACK_COLOR);
+    //display_set_bg_color(settings->color);
+  }
+  else if(mode == 2)
+  {
+    display_set_fg_color(MAGENTA_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  //if(settings->color == CHANNEL1_COLOR) display_text(xstart + 10, CH_REF_MENU_YPOS + 148, "CH1 to");
+  //else display_text(xstart + 10, CH_REF_MENU_YPOS + 148, "CH2 to");
+  display_text(xstart + 13, CH_REF_MENU_YPOS + 194, "Clear");//+78
+  display_text(xstart + 20, CH_REF_MENU_YPOS + 209, "ALL");//25
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_LOADtoREF1_item(PCHANNELSETTINGS settings, int mode)//set
+{
+  uint32 xstart;
+  xstart = settings->menuxpos + CH_REF_MENU_XPOS + 142;//6+68+68
+  
+  //Check if inactive or active
+  if((mode == 0)||(mode == 2))
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active - Set color based on channel color for the box behind the selected text
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF1_1_COLOR); else display_set_fg_color(REF1_2_COLOR);
+    //display_set_fg_color(scopesettings.ch_ref1.color); 
+    //display_set_fg_color(REF1_COLOR);
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref1.color); else display_set_fg_color(scopesettings.ch_ref5.color);
+  }
+
+  //Draw the background
+  //Draw the background in dark grey
+  //display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 6, 60, 40, 3);
+  //display_fill_rounded_rect(xstart+68, CH_REF_MENU_YPOS + 52, 60, 40, 3);
+  
+  //Draw the edge in a lighter grey
+  //display_set_fg_color(GREY_COLOR);
+  display_set_fg_color(GREEN_COLOR);
+  display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 6, 60, 40, 3);
+  //display_draw_rounded_rect(xstart+68, CH_REF_MENU_YPOS + 52, 60, 40, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    //display_set_bg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active so black foreground and yellow background
+    display_set_fg_color(BLACK_COLOR);
+    //display_set_bg_color(settings->color);
+  }
+  else if(mode == 2)
+  {
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref1.color); else display_set_fg_color(scopesettings.ch_ref5.color);
+    //display_set_fg_color(scopesettings.ch_ref1.color); 
+    //display_set_fg_color(REF1_COLOR);
+  }
+  
+  //Display the text
+  display_set_font(&font_3);
+  //if(settings->color == CHANNEL1_COLOR) display_text(xstart + 78, CH_REF_MENU_YPOS + 10, "CH1 to");//+78
+  //else 
+  display_text(xstart + 15, CH_REF_MENU_YPOS + 10, "Load");//+78
+  if(settings->color == CHANNEL1_COLOR) display_text(xstart + 13, CH_REF_MENU_YPOS + 25, "REF 1"); else display_text(xstart + 13, CH_REF_MENU_YPOS + 25, "REF 5");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_LOADtoREF2_item(PCHANNELSETTINGS settings, int mode)//set
+{
+  uint32 xstart;
+  xstart = settings->menuxpos + CH_REF_MENU_XPOS + 142;
+  
+  //Check if inactive or active
+  if((mode == 0)||(mode == 2))
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active - Set color based on channel color for the box behind the selected text
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF2_1_COLOR); else display_set_fg_color(REF2_2_COLOR);
+    //display_set_fg_color(scopesettings.ch_ref2.color);
+    //display_set_fg_color(REF2_COLOR);
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref2.color); else display_set_fg_color(scopesettings.ch_ref6.color);
+  }
+
+  //Draw the background
+  //Draw the background in dark grey
+  //display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 52, 60, 40, 3);
+  
+  //Draw the edge in a lighter grey
+  display_set_fg_color(GREEN_COLOR);
+  display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 52, 60, 40, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    //display_set_bg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active so black foreground and yellow background
+    display_set_fg_color(BLACK_COLOR);
+    //display_set_bg_color(settings->color);
+  }
+  else if(mode == 2)
+  {
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF2_1_COLOR); else display_set_fg_color(REF2_2_COLOR);
+    //display_set_fg_color(scopesettings.ch_ref2.color);
+    //display_set_fg_color(REF2_COLOR);
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref2.color); else display_set_fg_color(scopesettings.ch_ref6.color);
+  }
+  
+  //Display the text
+  display_set_font(&font_3);
+  display_text(xstart + 15, CH_REF_MENU_YPOS + 56, "Load");//+78
+  if(settings->color == CHANNEL1_COLOR) display_text(xstart + 13, CH_REF_MENU_YPOS + 71, "REF 2"); else display_text(xstart + 13, CH_REF_MENU_YPOS + 71, "REF 6");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_LOADtoREF3_item(PCHANNELSETTINGS settings, int mode)//set
+{
+  uint32 xstart;
+  xstart = settings->menuxpos + CH_REF_MENU_XPOS + 142;
+  
+  //Check if inactive or active
+  if((mode == 0)||(mode == 2))
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active - Set color based on channel color for the box behind the selected text
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF3_1_COLOR); else display_set_fg_color(REF3_2_COLOR);
+    //display_set_fg_color(scopesettings.ch_ref3.color);
+    //display_set_fg_color(REF3_COLOR);
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref3.color); else display_set_fg_color(scopesettings.ch_ref7.color);
+  }
+
+  //Draw the background
+  //Draw the background in dark grey
+  //display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 98, 60, 40, 3);
+  
+  //Draw the edge in a lighter grey
+  display_set_fg_color(GREEN_COLOR);
+  display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 98, 60, 40, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    //display_set_bg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active so black foreground and yellow background
+    display_set_fg_color(BLACK_COLOR);
+    //display_set_bg_color(settings->color);
+  }
+  else if(mode == 2)
+  {
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF3_1_COLOR); else display_set_fg_color(REF3_2_COLOR);
+    //display_set_fg_color(scopesettings.ch_ref3.color); 
+    //display_set_fg_color(REF3_COLOR);
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref3.color); else display_set_fg_color(scopesettings.ch_ref7.color);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(xstart + 15, CH_REF_MENU_YPOS + 102,  "Load");//+78
+  if(settings->color == CHANNEL1_COLOR) display_text(xstart + 13, CH_REF_MENU_YPOS + 117, "REF 3"); else display_text(xstart + 13, CH_REF_MENU_YPOS + 117, "REF 7");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_LOADtoREF4_item(PCHANNELSETTINGS settings, int mode)//set
+{
+  uint32 xstart;
+  xstart = settings->menuxpos + CH_REF_MENU_XPOS + 142;
+  
+  //Check if inactive or active
+  if((mode == 0)||(mode == 2))
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active - Set color based on channel color for the box behind the selected text
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF4_1_COLOR); else display_set_fg_color(REF4_2_COLOR);
+    //display_set_fg_color(scopesettings.ch_ref4.color); 
+    //display_set_fg_color(REF4_COLOR);
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref4.color); else display_set_fg_color(scopesettings.ch_ref8.color);
+  }
+
+  //Draw the background
+  //Draw the background in dark grey
+  //display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 144, 60, 40, 3);
+  
+  //Draw the edge in a lighter grey
+  display_set_fg_color(GREEN_COLOR);
+  display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 144, 60, 40, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    //display_set_bg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active so black foreground and yellow background
+    display_set_fg_color(BLACK_COLOR);
+    //display_set_bg_color(settings->color);
+  }
+  else if(mode == 2)
+  {
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF4_1_COLOR); else display_set_fg_color(REF4_2_COLOR);
+    //display_set_fg_color(scopesettings.ch_ref4.color); 
+    //display_set_fg_color(REF4_COLOR);
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref4.color); else display_set_fg_color(scopesettings.ch_ref8.color);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(xstart + 15, CH_REF_MENU_YPOS + 148,  "Load");//+78
+  if(settings->color == CHANNEL1_COLOR) display_text(xstart + 13, CH_REF_MENU_YPOS + 163, "REF 4"); else display_text(xstart + 13, CH_REF_MENU_YPOS + 163, "REF 8");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_LOAD_REF_ALL_item(PCHANNELSETTINGS settings, int mode)//set
+{
+  uint32 xstart;
+  xstart = settings->menuxpos + CH_REF_MENU_XPOS + 142;
+  
+  //Check if inactive or active
+  if((mode == 0)||(mode == 2))
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active - Set color based on channel color for the box behind the selected text
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF4_1_COLOR); else display_set_fg_color(REF4_2_COLOR);
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+  }
+
+  //Draw the background
+  //Draw the background in dark grey
+  //display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 190, 60, 40, 3);
+  
+  //Draw the edge in a grey
+  display_set_fg_color(GREY_COLOR);
+  display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 190, 60, 40, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    //display_set_bg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active so black foreground and yellow background
+    display_set_fg_color(BLACK_COLOR);
+    //display_set_bg_color(settings->color);
+  }
+  else if(mode == 2)
+  {
+    display_set_fg_color(GREEN_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  //if(settings->color == CHANNEL1_COLOR) display_text(xstart + 10, CH_REF_MENU_YPOS + 148, "CH1 to");
+  //else display_text(xstart + 10, CH_REF_MENU_YPOS + 148, "CH2 to");
+  display_text(xstart + 15, CH_REF_MENU_YPOS + 194, "Load");//+78
+  display_text(xstart + 20, CH_REF_MENU_YPOS + 209, "ALL");//25
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_SAVE_REF1_item(PCHANNELSETTINGS settings, int mode)//set
+{
+  uint32 xstart;
+  xstart = settings->menuxpos + CH_REF_MENU_XPOS + 210;//6+68+68+68
+  
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Active - Set color based on channel color for the box behind the selected text
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF1_1_COLOR); else display_set_fg_color(REF1_2_COLOR);
+    //display_set_fg_color(scopesettings.ch_ref1.color); 
+    //display_set_fg_color(REF1_COLOR);
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref1.color); else display_set_fg_color(scopesettings.ch_ref5.color);
+  }
+
+  //Draw the background
+  //Draw the background in dark grey
+  //display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 6, 60, 40, 3);
+  //display_fill_rounded_rect(xstart+68, CH_REF_MENU_YPOS + 52, 60, 40, 3);
+  
+  //Draw the edge in a lighter grey
+  //display_set_fg_color(GREY_COLOR);
+  display_set_fg_color(RED_COLOR);
+  display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 6, 60, 40, 3);
+  //display_draw_rounded_rect(xstart+68, CH_REF_MENU_YPOS + 52, 60, 40, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    //display_set_bg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Active so black foreground and yellow background
+    display_set_fg_color(BLACK_COLOR);
+    //display_set_bg_color(settings->color);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  //if(settings->color == CHANNEL1_COLOR) display_text(xstart + 78, CH_REF_MENU_YPOS + 10, "CH1 to");//+78
+  //else 
+  display_text(xstart + 15, CH_REF_MENU_YPOS + 10, "Save");//+78
+  if(settings->color == CHANNEL1_COLOR) display_text(xstart + 13, CH_REF_MENU_YPOS + 25, "REF 1"); else display_text(xstart + 13, CH_REF_MENU_YPOS + 25, "REF 5");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_SAVE_REF2_item(PCHANNELSETTINGS settings, int mode)//set
+{
+  uint32 xstart;
+  xstart = settings->menuxpos + CH_REF_MENU_XPOS + 210;
+  
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Active - Set color based on channel color for the box behind the selected text
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF2_1_COLOR); else display_set_fg_color(REF2_2_COLOR);
+    //display_set_fg_color(scopesettings.ch_ref2.color); 
+    //display_set_fg_color(REF2_COLOR);
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref2.color); else display_set_fg_color(scopesettings.ch_ref6.color);
+  }
+
+  //Draw the background
+  //Draw the background in dark grey
+  //display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 52, 60, 40, 3);
+  
+  //Draw the edge in a lighter grey
+  display_set_fg_color(RED_COLOR);
+  display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 52, 60, 40, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    //display_set_bg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Active so black foreground and yellow background
+    display_set_fg_color(BLACK_COLOR);
+    //display_set_bg_color(settings->color);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(xstart + 15, CH_REF_MENU_YPOS + 56, "Save");//+78
+  if(settings->color == CHANNEL1_COLOR) display_text(xstart + 13, CH_REF_MENU_YPOS + 71, "REF 2"); else display_text(xstart + 13, CH_REF_MENU_YPOS + 71, "REF 6");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_SAVE_REF3_item(PCHANNELSETTINGS settings, int mode)//set
+{
+  uint32 xstart;
+  xstart = settings->menuxpos + CH_REF_MENU_XPOS + 210;
+  
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Active - Set color based on channel color for the box behind the selected text
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF3_1_COLOR); else display_set_fg_color(REF3_2_COLOR);
+    //display_set_fg_color(scopesettings.ch_ref3.color); 
+    //display_set_fg_color(REF3_COLOR);
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref3.color); else display_set_fg_color(scopesettings.ch_ref7.color);
+  }
+
+  //Draw the background
+  //Draw the background in dark grey
+  //display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 98, 60, 40, 3);
+  
+  //Draw the edge in a lighter grey
+  display_set_fg_color(RED_COLOR);
+  display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 98, 60, 40, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    //display_set_bg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Active so black foreground and yellow background
+    display_set_fg_color(BLACK_COLOR);
+    //display_set_bg_color(settings->color);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(xstart + 15, CH_REF_MENU_YPOS + 102,  "Save");//+78
+  if(settings->color == CHANNEL1_COLOR) display_text(xstart + 13, CH_REF_MENU_YPOS + 117, "REF 3"); else display_text(xstart + 13, CH_REF_MENU_YPOS + 117, "REF 7");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_SAVE_REF4_item(PCHANNELSETTINGS settings, int mode)//set
+{
+  uint32 xstart;
+  xstart = settings->menuxpos + CH_REF_MENU_XPOS + 210;
+  
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Active - Set color based on channel color for the box behind the selected text
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF4_1_COLOR); else display_set_fg_color(REF4_2_COLOR);
+    //display_set_fg_color(scopesettings.ch_ref4.color); 
+    //display_set_fg_color(REF4_COLOR);
+    if(settings->color == CHANNEL1_COLOR) display_set_fg_color(scopesettings.ch_ref4.color); else display_set_fg_color(scopesettings.ch_ref8.color);
+  }
+
+  //Draw the background
+  //Draw the background in dark grey
+  //display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 144, 60, 40, 3);
+  
+  //Draw the edge in a lighter grey
+  display_set_fg_color(RED_COLOR);
+  display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 144, 60, 40, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    //display_set_bg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Active so black foreground and yellow background
+    display_set_fg_color(BLACK_COLOR);
+    //display_set_bg_color(settings->color);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(xstart + 15, CH_REF_MENU_YPOS + 148,  "Save");//+78
+  if(settings->color == CHANNEL1_COLOR) display_text(xstart + 13, CH_REF_MENU_YPOS + 163, "REF 4"); else display_text(xstart + 13, CH_REF_MENU_YPOS + 163, "REF 8");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_SAVE_REF_ALL_item(PCHANNELSETTINGS settings, int mode)//set
+{
+  uint32 xstart;
+  xstart = settings->menuxpos + CH_REF_MENU_XPOS + 210;
+  
+  //Check if inactive or active
+  if((mode == 0)||(mode == 2))
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active - Set color based on channel color for the box behind the selected text
+    //if(settings->color == CHANNEL1_COLOR) display_set_fg_color(REF4_1_COLOR); else display_set_fg_color(REF4_2_COLOR);
+    display_set_fg_color(ITEM_ACTIVE_COLOR);
+    
+  }
+
+  //Draw the background
+  //Draw the background in dark grey
+  //display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rounded_rect(xstart, CH_REF_MENU_YPOS + 190, 60, 40, 3);
+  
+  //Draw the edge in a grey
+  display_set_fg_color(GREY_COLOR);
+  display_draw_rounded_rect(xstart, CH_REF_MENU_YPOS + 190, 60, 40, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    //display_set_bg_color(DARKGREY_COLOR);
+  }
+  else if(mode == 1)
+  {
+    //Active so black foreground and yellow background
+    display_set_fg_color(BLACK_COLOR);
+    //display_set_bg_color(settings->color);
+  }
+  else if(mode == 2)
+  {
+    display_set_fg_color(RED_COLOR);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  //if(settings->color == CHANNEL1_COLOR) display_text(xstart + 10, CH_REF_MENU_YPOS + 148, "CH1 to");
+  //else display_text(xstart + 10, CH_REF_MENU_YPOS + 148, "CH2 to");
+  display_text(xstart + 15, CH_REF_MENU_YPOS + 194, "Save");//+78
+  display_text(xstart + 20, CH_REF_MENU_YPOS + 209, "ALL");//25
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_math_menu_item(PCHANNELSETTINGS settings, int mode)//set
+{
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Active so magenta background
+    display_set_fg_color(MAGENTA_COLOR);
+    //display_set_fg_color(settings->color);
+  }
+
+  //Draw the background
+  display_fill_rounded_rect(settings->menuxpos + 350, CH_MENU_YPOS + 52, 60, 40, 3);
+  
+  //Draw the edge in a lighter grey
+  display_set_fg_color(LIGHTGREY_COLOR);
+  //display_set_fg_color(GREY_COLOR);//GREY_COLOR
+  display_draw_rounded_rect(settings->menuxpos + 350, CH_MENU_YPOS + 52, 60, 40, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    display_set_bg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Active so black foreground and yellow background
+    display_set_fg_color(BLACK_COLOR);
+    display_set_bg_color(settings->color);
+  }
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(settings->menuxpos + 362, CH_MENU_YPOS + 56, "MATH");   
+  display_text(settings->menuxpos + 362, CH_MENU_YPOS + 71, "menu");
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_channel_open_math_menu(PCHANNELSETTINGS settings)
+{
+  //uint32 xstart;
+  //uint32 xend;
+  //uint32 select;
+  
+  //xstart = settings->menuxpos + CH_MATH_MENU_XPOS + 6;
+  
+  //Setup the menu in a separate buffer to be able to slide it onto the screen
+  display_set_screen_buffer(displaybuffertmp);//1
+  //display_set_screen_buffer(displaybuffer2);//1
+
+  //Draw the background in dark grey
+  display_set_fg_color(DARKGREY_COLOR);
+
+  //Fill the background
+  display_fill_rect(settings->menuxpos + CH_MATH_MENU_XPOS, CH_MATH_MENU_YPOS, CH_MATH_MENU_WIDTH, CH_MATH_MENU_HEIGHT);
+
+  //Draw the edge in a lighter grey
+  display_set_fg_color(LIGHTGREY_COLOR);
+  
+  //Set channel color
+  //display_set_fg_color(settings->color);
+
+  //Draw the edge
+  display_draw_rect(settings->menuxpos + CH_MATH_MENU_XPOS, CH_MATH_MENU_YPOS, CH_MATH_MENU_WIDTH, CH_MATH_MENU_HEIGHT);
+  
+  //**********************************************************
+  
+  scope_channel_math_select(settings);
+  
+  //**********************************************************
+     
+  //Set source and target for getting it on the actual screen 
+  display_set_source_buffer(displaybuffertmp);//1
+  //display_set_source_buffer(displaybuffer2);//1
+  display_set_screen_buffer((uint16 *)maindisplaybuffer);
+
+  //Slide the image onto the actual screen. The speed factor makes it start fast and end slow, Smaller value makes it slower.
+  display_slide_left_rect_onto_screen(settings->menuxpos + CH_MATH_MENU_XPOS, CH_MATH_MENU_YPOS, CH_MATH_MENU_WIDTH, CH_MATH_MENU_HEIGHT, 61000);
+    
+}
+
+
+void scope_channel_math_select(PCHANNELSETTINGS settings)
+{  
+  uint32 xstart;
+//  uint32 xend;
+  uint32 select;
+  
+  xstart = settings->menuxpos + CH_MATH_MENU_XPOS + 6;
+  
+  //Draw the background in dark grey
+  //display_set_fg_color(DARKGREY_COLOR);
+  
+  for(uint8 r=6; r<CH_MATH_MENU_HEIGHT; r+=46)
+  {
+    //Draw the background in dark grey
+    display_set_fg_color(DARKGREY_COLOR);
+    display_fill_rounded_rect(xstart, CH_MATH_MENU_YPOS + r, 60, 40, 3);
+    
+    
+    //Draw the edge in a lighter grey
+    display_set_fg_color(LIGHTGREY_COLOR);
+    display_draw_rounded_rect(xstart, CH_MATH_MENU_YPOS + r, 60, 40, 3);    
+  }
+  
+  //Draw the background in dark grey
+  display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rounded_rect(xstart+68, CH_MATH_MENU_YPOS + 6, 91, 40, 3);
+  display_fill_rounded_rect(xstart+68, CH_MATH_MENU_YPOS + 52, 91, 40, 3);
+  
+  //Draw the edge in a lighter grey
+  display_set_fg_color(LIGHTGREY_COLOR);
+  display_draw_rounded_rect(xstart+68, CH_MATH_MENU_YPOS + 6, 91, 40, 3);
+  display_draw_rounded_rect(xstart+68, CH_MATH_MENU_YPOS + 52, 91, 40, 3);
+  
+  //Display the text
+  display_set_font(&font_3);
+  display_set_fg_color(WHITE_COLOR);
+ 
+  display_text(xstart + 14, CH_MATH_MENU_YPOS + 18,  "A + B"); //6+8
+  display_text(xstart + 15, CH_MATH_MENU_YPOS + 64,  "A - B"); 
+  display_text(xstart + 14, CH_MATH_MENU_YPOS + 110, "A * B"); 
+  display_text(xstart + 14, CH_MATH_MENU_YPOS + 156, "A / B"); 
+  
+  //display_set_fg_color(BLACK_COLOR);
+  display_text(xstart + 18, CH_MATH_MENU_YPOS + 202, "OFF");
+  
+  display_set_fg_color(WHITE_COLOR);
+    
+  switch (channelA)
+  {
+    case 0: display_set_fg_color(CHANNEL1_COLOR); display_text(xstart + 89, CH_MATH_MENU_YPOS + 18, "CH1=>A"); break;
+    case 1: display_set_fg_color(CHANNEL2_COLOR); display_text(xstart + 89, CH_MATH_MENU_YPOS + 18, "CH2=>A"); break;
+    case 2: display_set_fg_color(REF1_COLOR);   display_text(xstart + 84, CH_MATH_MENU_YPOS + 18, "REF1=>A"); break;
+    case 3: display_set_fg_color(REF2_COLOR);   display_text(xstart + 84, CH_MATH_MENU_YPOS + 18, "REF2=>A"); break;
+    //case 2: display_set_fg_color(REF1_COLOR);   display_text(xstart + 74, CH_MATH_MENU_YPOS + 18, "REF CH1=>A"); break;
+    //case 3: display_set_fg_color(REF2_COLOR);   display_text(xstart + 74, CH_MATH_MENU_YPOS + 18, "REF CH2=>A"); break;
+    //case 4: display_set_fg_color(MATH_COLOR);     display_text(xstart + 82, CH_MATH_MENU_YPOS + 18, "MATH=>A"); break;      
+  }
+  
+  display_set_fg_color(WHITE_COLOR);
+  
+  switch (channelB)
+  {
+    case 0: display_set_fg_color(CHANNEL1_COLOR); display_text(xstart + 89, CH_MATH_MENU_YPOS + 64, "CH1=>B"); break;
+    case 1: display_set_fg_color(CHANNEL2_COLOR); display_text(xstart + 89, CH_MATH_MENU_YPOS + 64, "CH2=>B"); break;
+    case 2: display_set_fg_color(REF1_COLOR);   display_text(xstart + 84, CH_MATH_MENU_YPOS + 64, "REF1=>B"); break;
+    case 3: display_set_fg_color(REF2_COLOR);   display_text(xstart + 84, CH_MATH_MENU_YPOS + 64, "REF2=>B"); break;
+    //case 2: display_set_fg_color(REF1_COLOR);   display_text(xstart + 74, CH_MATH_MENU_YPOS + 64, "REF CH1=>B"); break;
+    //case 3: display_set_fg_color(REF2_COLOR);   display_text(xstart + 74, CH_MATH_MENU_YPOS + 64, "REF CH2=>B"); break;
+    //case 4: display_set_fg_color(MATH_COLOR);     display_text(xstart + 82, CH_MATH_MENU_YPOS + 64, "MATH=>B"); break;      
+  }
+
+
+  
+  //Draw the background
+  display_set_fg_color(GREEN_COLOR);
+   
+  
+  switch (mathmode) //fill color select mode
+  {
+    case 1: select = 6;   display_fill_rounded_rect(xstart, CH_MATH_MENU_YPOS + select, 60, 40, 3); display_set_fg_color(BLACK_COLOR);display_text(xstart+14, CH_MATH_MENU_YPOS + 18,  "A + B");  break;//6+8 break;
+    case 2: select = 52;  display_fill_rounded_rect(xstart, CH_MATH_MENU_YPOS + select, 60, 40, 3); display_set_fg_color(BLACK_COLOR);display_text(xstart+15, CH_MATH_MENU_YPOS + 64,  "A - B"); break;
+    case 3: select = 98;  display_fill_rounded_rect(xstart, CH_MATH_MENU_YPOS + select, 60, 40, 3); display_set_fg_color(BLACK_COLOR);display_text(xstart+14, CH_MATH_MENU_YPOS + 110, "A * B"); break;
+    case 4: select = 144; display_fill_rounded_rect(xstart, CH_MATH_MENU_YPOS + select, 60, 40, 3); display_set_fg_color(BLACK_COLOR);display_text(xstart+14, CH_MATH_MENU_YPOS + 156, "A / B");break;
+      
+    default: select = 190; display_set_fg_color(RED_COLOR);  display_fill_rounded_rect(xstart, CH_MATH_MENU_YPOS + select, 60, 40, 3); display_set_fg_color(BLACK_COLOR); display_text(xstart + 18, CH_MATH_MENU_YPOS + 202, "OFF"); break;
+  }
+        
+  //display_fill_rounded_rect(xstart, CH_MATH_MENU_YPOS + select, 60, 40, 3);
+  //display_fill_rounded_rect(settings->menuxpos + CH_MATH_MENU_XPOS + 6, CH_MATH_MENU_YPOS + 6, 60, 40, 3);
+  
+  //display_fill_rounded_rect(settings->menuxpos + 350, CH_MENU_YPOS + 52, 60, 40, 3);
+  
+  /*
+  //Draw the edge in a lighter grey
+  display_set_fg_color(LIGHTGREY_COLOR);
+  //display_set_fg_color(GREY_COLOR);//GREY_COLOR
+  display_draw_rounded_rect(xstart, CH_MATH_MENU_YPOS + 6, 60, 40, 3);
+  //display_draw_rounded_rect(settings->menuxpos + 350, CH_MENU_YPOS + 52, 60, 40, 3);
+  
+  display_draw_rounded_rect(xstart, CH_MATH_MENU_YPOS + 52, 60, 40, 3);
+  //display_draw_rounded_rect(settings->menuxpos + 350, CH_MENU_YPOS + 52, 60, 40, 3);
+    
+  display_draw_rounded_rect(xstart, CH_MATH_MENU_YPOS + 98, 60, 40, 3);
+  //display_draw_rounded_rect(settings->menuxpos + 350, CH_MENU_YPOS + 52, 60, 40, 3);
+  
+  display_draw_rounded_rect(xstart, CH_MATH_MENU_YPOS + 144, 60, 40, 3);
+  //display_draw_rounded_rect(settings->menuxpos + 350, CH_MENU_YPOS + 52, 60, 40, 3);
+  
+  display_draw_rounded_rect(xstart, CH_MATH_MENU_YPOS + 190, 60, 40, 3);
+  //display_draw_rounded_rect(settings->menuxpos + 350, CH_MENU_YPOS + 52, 60, 40, 3);
+  */
+  
+
+  //display_text(xstart, CH_MENU_YPOS + 71, "menu");
+  
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_open_keyboard_menu(void)
+{
+  //extern char numbuf[12];
+  //menuxpos = menuxpos + KEY_MENU_XPOS;
+  
+  //Setup the menu in a separate buffer to be able to slide it onto the screen
+  display_set_screen_buffer(displaybuffertmp);//1
+
+  //Draw the background in dark grey
+  display_set_fg_color(DARKGREY_COLOR);
+
+  //Fill the background
+  display_fill_rect(KEY_MENU_XPOS, KEY_MENU_YPOS, KEY_MENU_WIDTH, KEY_MENU_HEIGHT);
+
+  //Draw the edge in a lighter grey
+  display_set_fg_color(LIGHTGREY_COLOR);
+
+  //Draw the edge
+  display_draw_rect(KEY_MENU_XPOS, KEY_MENU_YPOS, KEY_MENU_WIDTH, KEY_MENU_HEIGHT);
+
+  //Draw the edge
+  display_draw_rect(KEY_MENU_XPOS+5, KEY_MENU_YPOS+30, KEY_MENU_WIDTH-10, 31);
+  
+  //Main texts in white
+  display_set_fg_color(WHITE_COLOR);
+  
+  //Select the font for the texts
+  display_set_font(&font_3);//3
+
+  if(freqmenuopen)   display_text(KEY_MENU_XPOS + 20, KEY_MENU_YPOS + 7, "GENERATOR                 Set frequency");//117
+  else if(dutymenuopen)   display_text(KEY_MENU_XPOS + 20, KEY_MENU_YPOS + 7, "GENERATOR                 Set duty");//117
+  else if(trignmenuopen)  display_text(KEY_MENU_XPOS + 20, KEY_MENU_YPOS + 7, "TRIGGER                       Set N");   //ui-type
+  
+  //display_text(KEY_MENU_XPOS +  97, KEY_MENU_YPOS + 216, "Time per Division");//166
+  
+  //Set dark grey color for the boxes behind the not selected texts
+  display_set_fg_color(LIGHTGREY_COLOR);
+  
+  //Clear the boxes for the not selected items 
+  display_fill_rect(KEY_MENU_XPOS +   5, KEY_MENU_YPOS + 284, 90, 50);  //MIN
+  display_fill_rect(KEY_MENU_XPOS + 101, KEY_MENU_YPOS + 284, 95, 50);
+  display_fill_rect(KEY_MENU_XPOS + 202, KEY_MENU_YPOS + 284, 90, 50);
+  
+  display_fill_rect(KEY_MENU_XPOS +   5, KEY_MENU_YPOS + 338, 90, 50);
+  display_fill_rect(KEY_MENU_XPOS + 101, KEY_MENU_YPOS + 338, 95, 50);
+  display_fill_rect(KEY_MENU_XPOS + 202, KEY_MENU_YPOS + 338, 90, 50);
+  
+  //Select the font for the texts
+  display_set_font(&font_3);
+  
+  //Set color for the text
+  display_set_fg_color(BLUE_COLOR);
+  display_text(KEY_MENU_XPOS + 38,  KEY_MENU_YPOS +  310, "MIN"); //38-300
+  //Set color for the text
+  display_set_fg_color(DARKGREEN_COLOR);
+  display_text(KEY_MENU_XPOS + 126, KEY_MENU_YPOS +  310, "Default"); //126
+  //Set color for the text
+  display_set_fg_color(RED_COLOR);
+  display_text(KEY_MENU_XPOS + 233, KEY_MENU_YPOS +  310, "MAX"); //233
+  
+  //Select the font for the texts
+  display_set_font(&font_2);
+  //Set color for the text
+  display_set_fg_color(WHITE_COLOR);
+  
+  if(freqmenuopen)
+  {
+    display_text(KEY_MENU_XPOS + 38,  KEY_MENU_YPOS +  293, "1 Hz"); //38-300
+    display_text(KEY_MENU_XPOS + 135, KEY_MENU_YPOS +  293, "1 kHz"); //126
+    display_text(KEY_MENU_XPOS + 230, KEY_MENU_YPOS +  293, "5 Mhz"); //233
+  }
+  
+  else if(dutymenuopen)
+  {
+    display_text(KEY_MENU_XPOS + 40,  KEY_MENU_YPOS +  293, "0 %"); //38-300
+    display_text(KEY_MENU_XPOS + 137, KEY_MENU_YPOS +  293, "50 %"); //135
+    display_text(KEY_MENU_XPOS + 230, KEY_MENU_YPOS +  293, "100 %"); //230
+  }
+  else if(trignmenuopen)
+  {
+    //ui-type: the Nth edge's N, 1 .. 65535 (ui-rows.md 2.3)
+    display_text(KEY_MENU_XPOS + 47,  KEY_MENU_YPOS +  293, "1");
+    display_text(KEY_MENU_XPOS + 145, KEY_MENU_YPOS +  293, "2");
+    display_text(KEY_MENU_XPOS + 230, KEY_MENU_YPOS +  293, "65535");
+  }
+  
+  
+  //Select the font for the texts
+  display_set_font(&font_3);
+  
+  //Set color for the text
+  display_set_fg_color(YELLOW_COLOR);
+  display_text(KEY_MENU_XPOS + 34,  KEY_MENU_YPOS +  354, "Back");
+  //Set color for the text
+  display_set_fg_color(WHITE_COLOR);
+  display_text(KEY_MENU_XPOS + 131, KEY_MENU_YPOS +  354, "Clear");
+  //Set color for the text
+  display_set_fg_color(GREEN_COLOR);
+  display_text(KEY_MENU_XPOS + 238, KEY_MENU_YPOS +  354, "OK");
+
+
+  
+  //display_set_fg_color(WHITE_COLOR);
+  //***************************************************************
+    //Select the font for the texts
+  display_set_font(&font_5);//3
+    
+  //Set color for the text
+  display_set_fg_color(GREY_COLOR);
+  //display_set_fg_color(YELLOW_COLOR);
+  
+  uint8 number_len = 0;
+  extern char numbuffer[NUMBUF_MAX];
+  extern uint8 numbuffer_len;
+
+  
+  if (numbuffer_len>0) number_len = numbuffer_len - 1; else number_len = 0;              
+  display_text(KEY_MENU_XPOS + 269-(number_len*12), KEY_MENU_YPOS + 34, numbuffer); //200
+  //buffer_clear(); 
+  
+
+  //Display the actual settings
+  scope_keyboard_select();
+ 
+  //Set source and target for getting it on the actual screen
+  display_set_source_buffer(displaybuffertmp);//1
+  display_set_screen_buffer((uint16 *)maindisplaybuffer);
+
+  //Slide the image onto the actual screen. The speed factor makes it start fast and end slow, Smaller value makes it slower.
+  //display_slide_top_rect_onto_screen(KEY_MENU_XPOS, KEY_MENU_YPOS, KEY_MENU_WIDTH, KEY_MENU_HEIGHT, 61000);
+  display_slide_right_rect_onto_screen(KEY_MENU_XPOS, KEY_MENU_YPOS, KEY_MENU_WIDTH, KEY_MENU_HEIGHT, 61000);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_keyboard_select(void)
+{
+  uint32 i,x = 0,y;
+
+  //Select the font for the texts
+  display_set_font(&font_5);
+
+  //Clear the boxes for the not selected items
+  for(i=0;i<((sizeof(keyboard_texts) / sizeof(int8 *)));i++)
+  {
+    if(((i%5) == 0)) x = 5; else x += 58;
+    y=((i / 5) * 53); 
+    
+    //Set dark grey color for the boxes behind the not selected texts
+    display_set_fg_color(MIDLEGREY_COLOR);
+  
+    display_fill_rect(KEY_MENU_XPOS + x, KEY_MENU_YPOS + y + 68, 55, 50);//35
+    
+    //Selected texts in white; the keys that do not apply in grey (ui-type: for N the prefixes and the sign too)
+    if((((i == 13)||(i == 14)||(i > 15))&&(genmenuopen==1)) ||
+       (trignmenuopen && ((i == 3)||(i == 8)||(i == 13)||(i == 14)||(i > 15))))
+      display_set_fg_color(GREY_COLOR);
+    else
+      display_set_fg_color(WHITE_COLOR);
+      
+    //o = x + keyboard_texts_x_offsets[i];
+    //Display the text from the table
+    display_text(KEY_MENU_XPOS + x + keyboard_texts_x_offsets[i], KEY_MENU_YPOS + 82 + y, (int8 *)keyboard_texts[i]);//49
+  }
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_open_acquisition_menu(void)
+{
+  //Setup the menu in a separate buffer to be able to slide it onto the screen
+  display_set_screen_buffer(displaybuffertmp);//1
+
+  //Draw the background in dark grey
+  display_set_fg_color(DARKGREY_COLOR);
+
+  //Fill the background
+  display_fill_rect(ACQ_MENU_XPOS, ACQ_MENU_YPOS, ACQ_MENU_WIDTH, ACQ_MENU_HEIGHT);
+
+  //Draw the edge in a lighter grey
+  display_set_fg_color(LIGHTGREY_COLOR);
+
+  //Draw the edge
+  display_draw_rect(ACQ_MENU_XPOS, ACQ_MENU_YPOS, ACQ_MENU_WIDTH, ACQ_MENU_HEIGHT);
+
+  //A two black line between the settings
+  display_set_fg_color(BLACK_COLOR);
+  display_draw_horz_line(ACQ_MENU_YPOS +  155, ACQ_MENU_XPOS + 8, ACQ_MENU_XPOS + UI_ACQ_GRID_RIGHT);
+  
+  //display_set_fg_color(BLACK_COLOR);
+  display_draw_horz_line(ACQ_MENU_YPOS +  211, ACQ_MENU_XPOS + 8, ACQ_MENU_XPOS + ACQ_MENU_WIDTH - 8);//-84
+  
+  //ui-sample: the Memory column's rule one box pitch right of 1.00o5's x + 304 (the Sample box is the row's fourth)
+  display_draw_vert_line(ACQ_MENU_XPOS + UI_ACQ_COL_X, ACQ_MENU_YPOS + 8, ACQ_MENU_YPOS + ACQ_MENU_HEIGHT - 8);
+
+  //Main texts in white
+  display_set_fg_color(WHITE_COLOR);
+
+  //Select the font for the texts
+  display_set_font(&font_3);
+  
+
+  //Display the texts
+  //fw-acqui: the grids' headings centred over the five columns
+  display_text(ACQ_MENU_XPOS + (8 + UI_ACQ_GRID_RIGHT - ui_text_width(&font_3, "Sample Rate")) / 2, ACQ_MENU_YPOS + 8, "Sample Rate");
+  display_text(ACQ_MENU_XPOS + (8 + UI_ACQ_GRID_RIGHT - ui_text_width(&font_3, "Time per Division")) / 2, ACQ_MENU_YPOS + UI_ACQ_TB_HEAD_Y, "Time per Division");
+  
+  display_text(ACQ_MENU_XPOS + UI_ACQ_MEM_HEAD_X, ACQ_MENU_YPOS +   8, "Memory");
+  //display_text(ACQ_MENU_XPOS + 324, ACQ_MENU_YPOS +   20, "deep"); //tab +6 
+
+  
+    //**********************************************************
+  
+  //Set dark grey color for the boxes behind the not selected texts
+  display_set_fg_color(LIGHTGREY_COLOR);
+  
+  //Clear the boxes for the not selected items (ACQ, Average, Long memory)
+  display_fill_rounded_rect(ACQ_MENU_XPOS + UI_ACQ_BOX_X(0), ACQ_MENU_YPOS + UI_ACQ_BOX_Y, UI_ACQ_BOX_W, UI_ACQ_BOX_H, 3);
+  
+  
+  //Select the font for the texts
+  display_set_font(&font_2);
+    
+  //Display Long/Short Mode text
+  if (!scopesettings.long_mode) 
+  { //Set orange color for the text
+    display_set_fg_color(ORANGE_COLOR);
+    display_text(ACQ_MENU_XPOS + 43, ACQ_MENU_YPOS +  168, "ACQ");
+    display_text(ACQ_MENU_XPOS + 24, ACQ_MENU_YPOS +  182, "Long mode");
+  }
+  else 
+  { //Set green color for the text
+    display_set_fg_color(GREEN_COLOR);
+    display_text(ACQ_MENU_XPOS + 43, ACQ_MENU_YPOS +  168, "ACQ");
+    display_text(ACQ_MENU_XPOS + 20, ACQ_MENU_YPOS +  182, "Short mode");
+  }
+  PC_ROLL_LABEL();
+  
+  //display_set_fg_color(WHITE_COLOR);
+  //***************************************************************
+
+  //Display the actual settings
+  scope_acquisition_speed_select();
+  scope_acquisition_timeperdiv_select();
+  //scope_acquisition_ACQ_mode_select();
+  scope_acquisition_Average_mode_select();    //ui-sample: Average, Filter, Sample and the Memory column's note
+
+  scope_acquisition_memory_deep_select();
+  //fw 0.2.56: acquisition only; Trace style and the Display variants are on the CTRL page
+
+  //Set source and target for getting it on the actual screen
+  display_set_source_buffer(displaybuffertmp);//1
+  display_set_screen_buffer((uint16 *)maindisplaybuffer);
+
+  //Slide the image onto the actual screen. The speed factor makes it start fast and end slow, Smaller value makes it slower.
+  display_slide_top_rect_onto_screen(ACQ_MENU_XPOS, ACQ_MENU_YPOS, ACQ_MENU_WIDTH, ACQ_MENU_HEIGHT, 69906);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+//fw-acqui (owner 2026-10-21): one cell of the five-column Sample Rate / Time per Division grids (ui_ctrl.h UI_ACQ_GRID_*),
+//the text centred on its measured width (1.00o5's per-text x offsets went with the four columns)
+static void acq_grid_cell(uint32 y0, uint32 i, const char *text, uint32 fill, uint32 fg)
+{
+  uint32 x = ACQ_MENU_XPOS + UI_ACQ_GRID_X(i), y = ACQ_MENU_YPOS + y0 + UI_ACQ_GRID_DY(i);
+
+  display_set_fg_color(fill);
+  display_fill_rounded_rect(x, y, UI_ACQ_GRID_W, UI_ACQ_GRID_H, 2);
+  display_set_fg_color(fg);
+  display_text(x + (UI_ACQ_GRID_W - ui_text_width(&font_2, text)) / 2, y + UI_ACQ_GRID_TEXT_DY, (int8 *)text);
+}
+
+void scope_acquisition_speed_select(void)
+{
+  uint32 i, fg;
+
+  //fw-stoprate: the rates take a tap except in roll, stopped too (the setting for the next RUN): grey text in roll
+  fg = acq_view_rate_live() ? WHITE_COLOR : LIGHTGREY1_COLOR;
+
+  display_set_font(&font_2);
+
+  //The rate setting green with black text, on the short time bases only (in roll the rate is off the grid)
+  for(i = 0; i < UI_ACQ_RATE_N; i++)
+  {
+    if((i == acq_view_rate_setting()) && (scopesettings.timeperdiv > 8))
+      acq_grid_cell(UI_ACQ_RATE_Y, i, (const char *)acquisition_speed_texts[i], GREEN_COLOR, BLACK_COLOR);
+    else
+      acq_grid_cell(UI_ACQ_RATE_Y, i, (const char *)acquisition_speed_texts[i], MIDLEGREY_COLOR, fg);
+  }
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_acquisition_timeperdiv_select(void)
+{
+  uint32 c, i;
+
+  display_set_font(&font_2);
+
+  //The short time bases from the fastest (10 ns/div, time_div_texts 33) to the slowest (200 ms/div, 11): cell i is
+  //time/div UI_ACQ_TB_TOP - i. The chosen one green with black text; the others white where the record can show them
+  //(fw 0.2.64: derived from the record, acq_view.c; fw-stoprate: stopped with a rate pending, where that rate can
+  //too), grey where not (a grey one cannot be chosen). Issue #2 follow-up: the interpolated time bases (20 and
+  //10 ns/div, under ten samples a division) are orange in place of white and of green
+  for(i = 0; i < UI_ACQ_TB_N; i++)
+  {
+    c = UI_ACQ_TB_TOP - i;
+
+    if((c == scopesettings.timeperdiv) && (scopesettings.timeperdiv > 8))
+      acq_grid_cell(UI_ACQ_TB_Y, i, (const char *)time_div_texts[c], acq_view_tb_interpolated(c) ? ORANGE_COLOR : GREEN_COLOR, BLACK_COLOR);
+    else
+      acq_grid_cell(UI_ACQ_TB_Y, i, (const char *)time_div_texts[c], MIDLEGREY_COLOR,
+                    !acq_view_tb_ok(c) ? 0x00686868 : acq_view_tb_interpolated(c) ? ORANGE_COLOR : WHITE_COLOR);
+  }
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_acquisition_ACQ_mode_select(void)
+{
+    //Set dark grey color for the boxes behind the not selected texts
+    display_set_fg_color(LIGHTGREY_COLOR);
+  
+    //Clear the boxes for the not selected items (ACQ)
+    display_fill_rounded_rect(ACQ_MENU_XPOS + UI_ACQ_BOX_X(0), ACQ_MENU_YPOS + UI_ACQ_BOX_Y, UI_ACQ_BOX_W, UI_ACQ_BOX_H, 3);
+
+    //Display Long/Short Mode text
+    if (scopesettings.long_mode)
+        {
+        scopesettings.timeperdiv = 20;
+        scopesettings.display_data_done = 1;
+        //Send the time base command for the sort time base
+        fpga_set_time_base(scopesettings.timeperdiv);
+        //Set green color for the text
+        display_set_fg_color(ORANGE_COLOR);
+        display_text(ACQ_MENU_XPOS + 43, ACQ_MENU_YPOS +  168, "ACQ");
+        display_text(ACQ_MENU_XPOS + 24, ACQ_MENU_YPOS +  182, "Long mode");
+        scopesettings.long_mode = 0;
+        }
+        else 
+        {
+        scopesettings.timeperdiv = 8;
+        display_set_fg_color(GREEN_COLOR);
+        display_text(ACQ_MENU_XPOS + 43, ACQ_MENU_YPOS +  168, "ACQ");
+        display_text(ACQ_MENU_XPOS + 20, ACQ_MENU_YPOS +  182, "Short mode");
+        scopesettings.long_mode = 1;
+        }
+    PC_ROLL_LABEL();
+          
+    //if((scopesettings.runstate))
+    //{
+        //Set the sample rate that belongs to the selected time per div setting
+        scopesettings.samplerate = time_per_div_sample_rate[scopesettings.timeperdiv];  
+
+        //Set the new setting in the FPGA
+        fpga_set_sample_rate(scopesettings.samplerate);
+    //}
+     
+    //scope_open_acquisition_menu();
+    //Update the top menu bar display
+    scope_acqusition_settings(0);
+                
+    //Display the actual settings
+    scope_acquisition_speed_select();
+    scope_acquisition_timeperdiv_select();
+    scope_acquisition_Average_mode_select();
+    //scope_acquisition_Long_memory_select();
+    
+    //scope_acquisition_memory_deep_select();
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+//ui-sample: the Average box is one of the row's boxes drawn from ui_acq_row_build (grey in roll and with Sample Peak,
+//its value kept); the Filter and Sample boxes and the Memory column's note come with it, so the roll toggle and every
+//tap in the row redraw them together
+void scope_acquisition_Average_mode_select(void)
+{
+  PC_UI_MASK(PC_MASK_ACQ_FILTER);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_acquisition_memory_deep_select(void)
+{                  
+  //Select the font for the texts
+  //display_set_font(&font_3);
+
+  //Set dark grey color for the boxes behind the not selected texts
+  //display_set_fg_color(DARKGREY_COLOR);
+  
+  //*********************
+  uint32 c,i,x,y;
+
+  //Select the font for the texts
+  display_set_font(&font_2);
+
+  //Set middle grey color for the boxes behind the not selected texts & highlight the selected item
+  display_set_fg_color(MIDLEGREY_COLOR);
+      
+  //Clear the boxes for the not selected items
+  for(i=0;i<(sizeof(memory_deep_texts) / sizeof(int8 *));i++)
+  { 
+    //Get the position of the item
+    x = UI_ACQ_CHIP_X + ACQ_MENU_XPOS;
+    y = (i * 36) + 33 + ACQ_MENU_YPOS;
+
+    //Set yellow color for the box behind the selected text
+    if(i == (scopesettings.samplecount/3000) - 1) display_set_fg_color(YELLOW_COLOR); else display_set_fg_color(MIDLEGREY_COLOR);
+      
+    display_fill_rounded_rect(x, y, 54, 25, 2);//53
+  }
+
+  for(i=0;i<(sizeof(memory_deep_texts) / sizeof(int8 *));i++)
+  {
+    //Settings displayed from smallest to highest value
+    c = (i);
+
+    //Check if the current text is the selected on
+    if(c != ((scopesettings.samplecount/3000) - 1))
+    {
+      //Available but viable not selected texts in white
+      display_set_fg_color(WHITE_COLOR);
+    }
+    else
+    {
+      //Selected texts in black
+      display_set_fg_color(BLACK_COLOR);
+    }
+
+    //Calculate the position of this text
+    x = UI_ACQ_CHIP_X + memory_deep_texts_x_offsets[c];
+    y = (c * 36) +  38;
+
+    //Display the text from the table
+    display_text(ACQ_MENU_XPOS + x, ACQ_MENU_YPOS + y, (int8 *)memory_deep_texts[c]);
+  }
+
+  PC_UI_MASK(PC_MASK_ACQ_MEMORY);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+int scope_trigger_menu_height(void)
+{
+  return 336 + (pc_glue_trig_params() ? 94 : 0) + (bode_view_active() ? BU_TRIG_NOTE_H : 0);
+}
+
+//ui-type: text placed by its measured width (ui_fmt.h), in the font set
+static void trig_text_c(uint32 xc, uint32 y, const char *s)
+{
+  display_text(xc - ui_text_width(&font_3, s) / 2, y, (int8 *)s);
+}
+
+static void trig_text_r(uint32 xr, uint32 y, const char *s)
+{
+  display_text(xr - ui_text_width(&font_3, s), y, (int8 *)s);
+}
+
+//A choice box in the menu's construction (22 px, radius 2): chosen is filled in `color` with black text, the others are
+//the dark box with a grey edge and white text (grey in the waveform viewer, where the rows are inert). tx: the text's
+//x as 1.00o5 placed it, 0 for centred
+static void trig_box(uint32 x, uint32 y, uint32 w, const char *text, int chosen, uint32 color, uint32 tx)
+{
+  display_set_font(&font_3);
+
+  if(chosen)
+  {
+    display_set_fg_color(color);
+    display_fill_rounded_rect(x, y, w, 22, 2);
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    display_set_fg_color(DARKGREY_COLOR);
+    display_fill_rounded_rect(x, y, w, 22, 2);
+    display_set_fg_color(GREY_COLOR);
+    display_draw_rounded_rect(x, y, w, 22, 2);
+    display_set_fg_color(scopesettings.waveviewmode ? LIGHTGREY1_COLOR : WHITE_COLOR);
+  }
+
+  if(tx)
+    display_text(tx, y + 2, (int8 *)text);
+  else
+    trig_text_c(x + w / 2, y + 2, text);
+}
+
+//The fold-out's value row (bode_view.c ROW_VALUE2, the Frequency response Sweep's Start and Stop) inside the trigger
+//menu, 204 x 44 at x + 8: - and + keys at the ends, the label, the value in pale yellow (grey in the viewer). value_box:
+//the value stands in an outlined box of its own (N: a tap on it opens the keypad). Without keys the two-state row
+//(Pulse Shorter / Longer: a tap toggles)
+static void trig_row(uint32 ry, const char *label, const char *value, int keys, int value_box)
+{
+  uint32 rx = TRIGGER_MENU_XPOS + 8, rw = 204, ty = ry + 14;
+  uint32 fg = scopesettings.waveviewmode ? LIGHTGREY1_COLOR : WHITE_COLOR;
+  uint32 vc = scopesettings.waveviewmode ? LIGHTGREY1_COLOR : PALEYELLOW_COLOR;
+
+  display_set_fg_color(LIGHTGREY_COLOR);
+  display_fill_rounded_rect(rx, ry, rw, 44, 3);
+  display_set_font(&font_3);
+
+  if(!keys)
+  {
+    display_set_fg_color(fg);
+    display_text(rx + 10, ty, (int8 *)label);
+    display_set_fg_color(vc);
+    trig_text_r(rx + rw - 10, ty, value);
+    return;
+  }
+
+  display_set_fg_color(GREY_COLOR);
+  display_fill_rounded_rect(rx + 4, ry + 4, 30, 36, 2);
+  display_fill_rounded_rect(rx + rw - 34, ry + 4, 30, 36, 2);
+  display_set_fg_color(fg);
+
+  //fw-acqui (owner 2026-10-21): the key glyphs in the 24 px font, about twice the 16 px ones (+ 11 x 11 instead of 6 x 5,
+  //- 6 x 3 instead of 3 x 1), each bar on the key's middle row (ry + 22): font_5 has the + bar on its rows 10..12 and
+  //the - on rows 12..14
+  display_set_font(&font_5);
+  display_text(rx + 19 - ui_text_width(&font_5, "-") / 2, ry + 9, (int8 *)"-");
+  display_text(rx + rw - 19 - ui_text_width(&font_5, "+") / 2, ry + 11, (int8 *)"+");
+  display_set_font(&font_3);
+  display_text(rx + 40, ty, (int8 *)label);
+  display_set_fg_color(vc);
+
+  if(value_box)
+  {
+    display_draw_rounded_rect(rx + rw - 112, ry + 7, 72, 30, 3);
+    trig_text_c(rx + rw - 76, ty, value);
+  }
+  else
+    trig_text_r(rx + rw - 40, ty, value);
+}
+
+//The menu into the current screen buffer: on opening (into the slide buffer) and again in place when the type changes
+//and the height with it (statemachine.c)
+void scope_draw_trigger_menu(void)
+{
+  uint32 xstart = TRIGGER_MENU_XPOS + 10, xend = TRIGGER_MENU_XPOS + TRIGGER_MENU_WIDTH - 10, h = TRIGGER_MENU_HEIGHT;
+  int    pulse = trig_ui.type == TUI_PULSE;
+
+  //The background in dark grey with a lighter edge
+  display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rect(TRIGGER_MENU_XPOS, TRIGGER_MENU_YPOS, TRIGGER_MENU_WIDTH, h);
+  display_set_fg_color(LIGHTGREY_COLOR);
+  display_draw_rect(TRIGGER_MENU_XPOS, TRIGGER_MENU_YPOS, TRIGGER_MENU_WIDTH, h);
+
+  //Black lines between the rows, 56 px apart
+  display_set_fg_color(BLACK_COLOR);
+  display_draw_horz_line(TRIGGER_MENU_YPOS + 54, xstart, xend);
+  display_draw_horz_line(TRIGGER_MENU_YPOS + 110, xstart, xend);
+  display_draw_horz_line(TRIGGER_MENU_YPOS + 166, xstart, xend);
+  display_draw_horz_line(TRIGGER_MENU_YPOS + 222, xstart, xend);
+  display_draw_horz_line(TRIGGER_MENU_YPOS + 278, xstart, xend);
+
+  //The row labels in white; under Type Pulse the edge row is the pulse's polarity (ui-rows.md 2.2)
+  display_set_fg_color(WHITE_COLOR);
+  display_set_font(&font_3);
+  display_text(TRIGGER_MENU_XPOS+10, TRIGGER_MENU_YPOS+10,  "Trigger");
+  display_text(TRIGGER_MENU_XPOS+10, TRIGGER_MENU_YPOS+29,  "mode");
+  display_text(TRIGGER_MENU_XPOS+10, TRIGGER_MENU_YPOS+66,  pulse ? "Pulse" : "Trigger");
+  display_text(TRIGGER_MENU_XPOS+10, TRIGGER_MENU_YPOS+85,  pulse ? "polarity" : "edge");
+  display_text(TRIGGER_MENU_XPOS+10, TRIGGER_MENU_YPOS+122, "Trigger");
+  display_text(TRIGGER_MENU_XPOS+10, TRIGGER_MENU_YPOS+141, "channel");
+  display_text(TRIGGER_MENU_XPOS+10, TRIGGER_MENU_YPOS+178, "Trigger");
+  display_text(TRIGGER_MENU_XPOS+10, TRIGGER_MENU_YPOS+197, "position");
+  display_text(TRIGGER_MENU_XPOS+10, TRIGGER_MENU_YPOS+234, "Always");
+  display_text(TRIGGER_MENU_XPOS+10, TRIGGER_MENU_YPOS+253, "50%");
+  display_text(TRIGGER_MENU_XPOS+10, TRIGGER_MENU_YPOS+290, "Trigger");
+  display_text(TRIGGER_MENU_XPOS+10, TRIGGER_MENU_YPOS+309, "type");
+
+  //fw 0.2.71 (bode-ui.md 7): Frequency response does not use the trigger (its captures run in the FPGA's auto mode);
+  //the note is the last row, under the Type row (its parameter rows are not drawn there, ui-rows.md 2.7)
+  if(bode_view_active())
+  {
+    display_set_font(&font_2);
+    display_set_fg_color(0x00A0A0A0);
+    display_text(TRIGGER_MENU_XPOS+10, TRIGGER_MENU_YPOS + h - 22, (int8 *)bu_trig_note);
+    display_set_font(&font_3);
+    display_set_fg_color(WHITE_COLOR);
+  }
+
+  //Display the icon with the set colors
+  display_copy_icon_use_colors(trigger_50_percent_icon, TRIGGER_MENU_XPOS+75, TRIGGER_MENU_YPOS+238, 24, 24);
+
+  //Display the actual settings
+  scope_trigger_mode_select();
+  scope_trigger_edge_select();
+  scope_trigger_channel_select();
+  scope_trigger_position_select();
+  scope_always_trigger50_select();
+  scope_trigger_type_select();
+  scope_trigger_param_select();
+}
+
+void scope_open_trigger_menu(void)
+{
+  //ui-type: the Width / Idle time into the rate's range before the rows show (the notice when one snapped)
+  pc_glue_trig_rate_check();
+
+  //Setup the menu in a separate buffer to be able to slide it onto the screen
+  display_set_screen_buffer(displaybuffertmp);
+  scope_draw_trigger_menu();
+
+  //Set source and target for getting it on the actual screen
+  display_set_source_buffer(displaybuffertmp);
+  display_set_screen_buffer((uint16 *)maindisplaybuffer);
+
+  //Slide the image onto the actual screen. The speed factor makes it start fast and end slow, Smaller value makes it slower.
+  display_slide_top_rect_onto_screen(TRIGGER_MENU_XPOS, TRIGGER_MENU_YPOS, TRIGGER_MENU_WIDTH, TRIGGER_MENU_HEIGHT, 56415);
+}
+
+//==============================================================================
+
+void scope_trigger_mode_select(void)
+{
+  //Select the font for the texts
+  display_set_font(&font_3);
+
+  //Set dark grey color for the boxes behind the not selected texts
+  display_set_fg_color(DARKGREY_COLOR);
+
+  //Check which trigger mode is selected
+  switch(scopesettings.triggermode)
+  {
+    case 0:                                 //AUTO
+      //dark grey single and normal
+      display_fill_rounded_rect(TRIGGER_MENU_XPOS+65, TRIGGER_MENU_YPOS+17, 47, 22, 2);//661 56
+      display_fill_rounded_rect(TRIGGER_MENU_XPOS+156, TRIGGER_MENU_YPOS+17, 54, 22, 2);//692 56
+      display_set_fg_color(GREY_COLOR);//GREY_COLOR
+      display_draw_rounded_rect(TRIGGER_MENU_XPOS+65, TRIGGER_MENU_YPOS+17, 47, 22, 2);//661 56
+      display_draw_rounded_rect(TRIGGER_MENU_XPOS+156, TRIGGER_MENU_YPOS+17, 54, 22, 2);//692 56
+      break;
+
+    case 1:                                 //SINGLE
+      //dark grey auto and normal
+      display_fill_rounded_rect(TRIGGER_MENU_XPOS+116, TRIGGER_MENU_YPOS+17, 36, 22, 2);//628 57 20 38
+      display_fill_rounded_rect(TRIGGER_MENU_XPOS+156, TRIGGER_MENU_YPOS+17, 54, 22, 2);
+      display_set_fg_color(GREY_COLOR);//GREY_COLOR
+      display_draw_rounded_rect(TRIGGER_MENU_XPOS+116, TRIGGER_MENU_YPOS+17, 36, 22, 2);//628 57 20 38
+      display_draw_rounded_rect(TRIGGER_MENU_XPOS+156, TRIGGER_MENU_YPOS+17, 54, 22, 2);//692 56
+      break;
+
+    default:                                //NORMAL
+      //dark grey auto and single
+      display_fill_rounded_rect(TRIGGER_MENU_XPOS+65, TRIGGER_MENU_YPOS+17, 47, 22, 2);//629 57 20 38
+      display_fill_rounded_rect(TRIGGER_MENU_XPOS+116, TRIGGER_MENU_YPOS+17, 36, 22, 2);//661
+      display_set_fg_color(GREY_COLOR);//GREY_COLOR
+      display_draw_rounded_rect(TRIGGER_MENU_XPOS+65, TRIGGER_MENU_YPOS+17, 47, 22, 2);//661 56
+      display_draw_rounded_rect(TRIGGER_MENU_XPOS+116, TRIGGER_MENU_YPOS+17, 36, 22, 2);//661
+      break;
+  }
+
+  //Set trigger color for the box behind the selected text
+  //display_set_fg_color(TRIGGER_COLOR);
+
+  //Check if which trigger mode to highlight
+  switch(scopesettings.triggermode)
+  {
+    case 0:
+      //Highlight auto mode
+      display_set_fg_color(TRIGGER_COLOR);  
+      display_fill_rounded_rect(TRIGGER_MENU_XPOS+116, TRIGGER_MENU_YPOS+17, 36, 22, 2);//629 57 20 38
+      break;
+
+    case 1:
+      //Highlight single mode
+      display_set_fg_color(ORANGE_COLOR); 
+      display_fill_rounded_rect(TRIGGER_MENU_XPOS+65, TRIGGER_MENU_YPOS+17, 47, 22, 2);//661 68 101 132
+      break;
+
+    default:
+      //Highlight normal mode
+      display_set_fg_color(DARKGREEN_COLOR);
+      display_fill_rounded_rect(TRIGGER_MENU_XPOS+156, TRIGGER_MENU_YPOS+17, 54, 22, 2);//692
+      break;
+  }
+
+  //Check if trigger mode is auto
+  if(scopesettings.triggermode == 0)
+  {
+    //Yes so black auto text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //When not selected check if in normal view mode
+    if(scopesettings.waveviewmode)
+    {  
+      //Grey auto text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+    else
+    {
+      //White auto text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+  }
+
+  //Display the auto text
+  display_text(TRIGGER_MENU_XPOS+120, TRIGGER_MENU_YPOS+19, "Auto");//71 11 72 5
+  //display_text(TRIGGER_MENU_XPOS+69, TRIGGER_MENU_YPOS+11, "Au");//71 11
+  //display_text(TRIGGER_MENU_XPOS+71, TRIGGER_MENU_YPOS+28, "to");//73 28
+
+  //Check if trigger mode is single
+  if(scopesettings.triggermode == 1)
+  {
+    //Yes so black single text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //When not selected check if in normal view mode
+    if(scopesettings.waveviewmode)
+    {
+      //Grey single text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+    else
+    {
+      //White single text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+  }
+
+  //Display the single text
+  display_text(TRIGGER_MENU_XPOS+68, TRIGGER_MENU_YPOS+19,  "Single");//666 110 19
+  //display_text(TRIGGER_MENU_XPOS+104, TRIGGER_MENU_YPOS+9,  "Si");//666
+  //display_text(TRIGGER_MENU_XPOS+103, TRIGGER_MENU_YPOS+19, "ng");
+  //display_text(TRIGGER_MENU_XPOS+105, TRIGGER_MENU_YPOS+32, "le");
+
+  //Check if trigger mode is normal
+  if(scopesettings.triggermode > 1)
+  {
+    //Yes so black normal text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //When not selected check if in normal view mode
+    if(scopesettings.waveviewmode)
+    {
+      //Grey normal text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);        
+    }
+    else
+    {
+      //White normal text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+  }
+
+  //Display the normal text
+  display_text(TRIGGER_MENU_XPOS+160, TRIGGER_MENU_YPOS+19,  "Normal");//695 155 33
+  //display_text(TRIGGER_MENU_XPOS+134, TRIGGER_MENU_YPOS+9,  "No");//695
+  //display_text(TRIGGER_MENU_XPOS+134, TRIGGER_MENU_YPOS+19, "rm");
+  //display_text(TRIGGER_MENU_XPOS+136, TRIGGER_MENU_YPOS+32, "al");
+}
+
+//==============================================================================
+
+void scope_trigger_edge_select(void)
+{
+  int rising = scopesettings.triggeredge == 0;
+
+  //ui-type (ui-rows.md 2.2): under Type Pulse the row is the pulse's polarity, the same setting (0x16): Positive is
+  //Rising, Negative is Falling, in their colours
+  if(trig_ui.type == TUI_PULSE)
+  {
+    trig_box(TRIGGER_MENU_XPOS+66,  TRIGGER_MENU_YPOS+74, 62, "Positive", rising,  LIGHTRED_COLOR,  0);
+    trig_box(TRIGGER_MENU_XPOS+147, TRIGGER_MENU_YPOS+74, 62, "Negative", !rising, LDARKBLUE_COLOR, 0);
+  }
+  else
+  {
+    trig_box(TRIGGER_MENU_XPOS+70,  TRIGGER_MENU_YPOS+74, 55, "Rising",  rising,  LIGHTRED_COLOR,  TRIGGER_MENU_XPOS+78);
+    trig_box(TRIGGER_MENU_XPOS+150, TRIGGER_MENU_YPOS+74, 55, "Falling", !rising, LDARKBLUE_COLOR, TRIGGER_MENU_XPOS+156);
+  }
+
+  //The symbol of the type and its edge / polarity in the slot between the boxes
+  display_set_fg_color(DARKGREY_COLOR);
+  scope_trigger_symbol(TRIGGER_MENU_XPOS+66, TRIGGER_MENU_YPOS+59, scopesettings.waveviewmode ? LIGHTGREY1_COLOR : WHITE_COLOR);
+}
+
+//==============================================================================
+
+//ui-type: the sixth row, Trigger type: Edge, Pulse (width), Nth (edge); the chosen one in the trigger's green
+void scope_trigger_type_select(void)
+{
+  trig_box(TRIGGER_MENU_XPOS+65,  TRIGGER_MENU_YPOS+297, 44, "Edge",  trig_ui.type == TUI_EDGE,  TRIGGER_COLOR, 0);
+  trig_box(TRIGGER_MENU_XPOS+113, TRIGGER_MENU_YPOS+297, 50, "Pulse", trig_ui.type == TUI_PULSE, TRIGGER_COLOR, 0);
+  trig_box(TRIGGER_MENU_XPOS+167, TRIGGER_MENU_YPOS+297, 40, "Nth",   trig_ui.type == TUI_NTH,   TRIGGER_COLOR, 0);
+}
+
+//==============================================================================
+
+//ui-type: rows seven and eight, the type's parameters (ui-rows.md 2.3): Pulse has the Width (a ladder step the rate can
+//arm) and Shorter / Longer; Nth has N (in its value box, the keypad on a tap) and the Idle time (Off, or a step)
+void scope_trigger_param_select(void)
+{
+  char n[8];
+
+  if(!pc_glue_trig_params())
+    return;
+
+  if(trig_ui.type == TUI_PULSE)
+  {
+    trig_row(TRIGGER_MENU_YPOS + 334, "Width", tui_step_text(trig_ui.width_i), 1, 0);
+    trig_row(TRIGGER_MENU_YPOS + 380, "Pulse", trig_ui.longer ? "Longer" : "Shorter", 0, 0);
+  }
+  else
+  {
+    tui_n_text(n, trig_ui.n);
+    trig_row(TRIGGER_MENU_YPOS + 334, "N", n, 1, 1);
+    trig_row(TRIGGER_MENU_YPOS + 380, "Idle", tui_idle_text(trig_ui.idle_i), 1, 0);
+  }
+}
+
+//==============================================================================
+
+void scope_trigger_channel_select(void)
+{
+  //Select the font for the texts
+  display_set_font(&font_3);
+
+  //Set dark grey color for the box behind the not selected text
+  display_set_fg_color(DARKGREY_COLOR);
+
+  //Check if channel is 1 or 2 or EXT
+  if(scopesettings.triggerchannel == 0)//0-ch1
+  {
+    //1 so dark grey box behind CH2 text
+    display_fill_rounded_rect(TRIGGER_MENU_XPOS+121, TRIGGER_MENU_YPOS+129, 33, 22, 2);//118
+    //2 so dark grey box behind EXT text
+    display_fill_rounded_rect(TRIGGER_MENU_XPOS+172, TRIGGER_MENU_YPOS+129, 33, 22, 2);//166
+    display_set_fg_color(GREY_COLOR);//GREY_COLOR
+    display_draw_rounded_rect(TRIGGER_MENU_XPOS+121, TRIGGER_MENU_YPOS+129, 33, 22, 2);//118
+    display_draw_rounded_rect(TRIGGER_MENU_XPOS+172, TRIGGER_MENU_YPOS+129, 33, 22, 2);
+  }
+  else if(scopesettings.triggerchannel == 1)//1-ch2
+  {
+    //2 so dark grey box behind CH1 text
+    display_fill_rounded_rect(TRIGGER_MENU_XPOS+70, TRIGGER_MENU_YPOS+129, 33, 22, 2);
+    //2 so dark grey box behind EXT text
+    display_fill_rounded_rect(TRIGGER_MENU_XPOS+172, TRIGGER_MENU_YPOS+129, 33, 22, 2);
+    display_set_fg_color(GREY_COLOR);//GREY_COLOR
+    display_draw_rounded_rect(TRIGGER_MENU_XPOS+70, TRIGGER_MENU_YPOS+129, 33, 22, 2);
+    display_draw_rounded_rect(TRIGGER_MENU_XPOS+172, TRIGGER_MENU_YPOS+129, 33, 22, 2);
+  }
+  else if(scopesettings.triggerchannel == 2)//2-ext
+  {
+    //2 so dark grey box behind CH1 text
+    display_fill_rounded_rect(TRIGGER_MENU_XPOS+70, TRIGGER_MENU_YPOS+129, 33, 22, 2);
+    //1 so dark grey box behind CH2 text
+    display_fill_rounded_rect(TRIGGER_MENU_XPOS+121, TRIGGER_MENU_YPOS+129, 33, 22, 2);//188
+    display_set_fg_color(GREY_COLOR);//GREY_COLOR
+    display_draw_rounded_rect(TRIGGER_MENU_XPOS+70, TRIGGER_MENU_YPOS+129, 33, 22, 2);
+    display_draw_rounded_rect(TRIGGER_MENU_XPOS+121, TRIGGER_MENU_YPOS+129, 33, 22, 2);
+  }
+
+  //Set trigger color for the box behind the selected text
+  //display_set_fg_color(TRIGGER_COLOR);
+
+  //Check if channel is 1 or 2 or EXT
+  if(scopesettings.triggerchannel == 0)//0-ch1
+  {
+    //Set channel color for the box behind the selected text
+    display_set_fg_color(CHANNEL1_COLOR);
+    //1 so trigger color box behind CH1 text
+    display_fill_rounded_rect(TRIGGER_MENU_XPOS+70, TRIGGER_MENU_YPOS+129, 33, 22, 2);
+  }
+  else if(scopesettings.triggerchannel == 1)//1-ch2
+  {
+    display_set_fg_color(CHANNEL2_COLOR);
+    //2 so trigger color box behind CH2 text
+    display_fill_rounded_rect(TRIGGER_MENU_XPOS+121, TRIGGER_MENU_YPOS+129, 33, 22, 2);//188
+  }
+  else if(scopesettings.triggerchannel == 2)
+  {
+    display_set_fg_color(EXTERN_TRIG_COLOR);
+    //2 so trigger color box behind CH2 text
+    display_fill_rounded_rect(TRIGGER_MENU_XPOS+172, TRIGGER_MENU_YPOS+129, 33, 22, 2);//188
+  }
+
+  //Check if channel is 1 or 2
+  if(scopesettings.triggerchannel == 0)
+  {
+    //1 so black CH1 text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //2 so white or grey CH1 text
+    if((!scopesettings.waveviewmode) && scopesettings.channel1.enable)
+    {
+      //White text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+    else
+    {
+      //Grey text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+  }
+
+  //Display the CH1 text
+  display_text(TRIGGER_MENU_XPOS+74, TRIGGER_MENU_YPOS+132, "CH1");//191
+  //-----------------------------------------------------
+
+  //Check if channel is 1 or 2
+  if(scopesettings.triggerchannel == 1)
+  {
+    //2 so black CH2 text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //1 so white or grey CH2 text
+    if((!scopesettings.waveviewmode) && scopesettings.channel2.enable)
+    {
+      //White text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+    else
+    {
+      //Grey text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+  }
+
+  //Display the CH2 text
+  display_text(TRIGGER_MENU_XPOS+125, TRIGGER_MENU_YPOS+132, "CH2");
+  
+    //-----------------------------------------------------
+
+  //Check if channel is 1 or 2
+  if(scopesettings.triggerchannel == 2)
+  {
+    // so black EXT text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //so white or grey EXT text
+    //if((!scopesettings.waveviewmode) && scopesettings.channel2.enable)
+    if((!scopesettings.waveviewmode))
+    {
+      //White text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+    else
+    {
+      //Grey text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+  }
+
+  //Display the CH2 text
+  display_text(TRIGGER_MENU_XPOS+176, TRIGGER_MENU_YPOS+132, "EXT");
+}
+
+//==============================================================================
+
+void scope_trigger_position_select(void)
+{
+//Select the font for the texts
+  display_set_font(&font_3);
+
+  //Set dark grey color for the box behind the not selected text
+  display_set_fg_color(DARKGREY_COLOR);
+
+  //Check if trigger point is 25 50 75%
+  if(fpgasettings.settriggerpoint == scopesettings.samplecount / 4)//25%
+  {
+    //1 so dark grey box behind 50% text
+    display_fill_rounded_rect(TRIGGER_MENU_XPOS+121, TRIGGER_MENU_YPOS+185, 33, 22, 2);//118
+    //2 so dark grey box behind 75% text
+    display_fill_rounded_rect(TRIGGER_MENU_XPOS+172, TRIGGER_MENU_YPOS+185, 33, 22, 2);//166
+    display_set_fg_color(GREY_COLOR);//GREY_COLOR
+    display_draw_rounded_rect(TRIGGER_MENU_XPOS+121, TRIGGER_MENU_YPOS+185, 33, 22, 2);//118
+    display_draw_rounded_rect(TRIGGER_MENU_XPOS+172, TRIGGER_MENU_YPOS+185, 33, 22, 2);
+  }
+  else if(fpgasettings.settriggerpoint == scopesettings.samplecount / 2)//50%
+  {
+    //2 so dark grey box behind 25% text
+    display_fill_rounded_rect(TRIGGER_MENU_XPOS+70, TRIGGER_MENU_YPOS+185, 33, 22, 2);
+    //2 so dark grey box behind 75% text
+    display_fill_rounded_rect(TRIGGER_MENU_XPOS+172, TRIGGER_MENU_YPOS+185, 33, 22, 2);
+    display_set_fg_color(GREY_COLOR);//GREY_COLOR
+    display_draw_rounded_rect(TRIGGER_MENU_XPOS+70, TRIGGER_MENU_YPOS+185, 33, 22, 2);
+    display_draw_rounded_rect(TRIGGER_MENU_XPOS+172, TRIGGER_MENU_YPOS+185, 33, 22, 2);
+  }
+  else if(fpgasettings.settriggerpoint == scopesettings.samplecount - 1000)//75%
+  {
+    //2 so dark grey box behind 25% text
+    display_fill_rounded_rect(TRIGGER_MENU_XPOS+70, TRIGGER_MENU_YPOS+185, 33, 22, 2);
+    //1 so dark grey box behind 50% text
+    display_fill_rounded_rect(TRIGGER_MENU_XPOS+121, TRIGGER_MENU_YPOS+185, 33, 22, 2);//188
+    display_set_fg_color(GREY_COLOR);//GREY_COLOR
+    display_draw_rounded_rect(TRIGGER_MENU_XPOS+70, TRIGGER_MENU_YPOS+185, 33, 22, 2);
+    display_draw_rounded_rect(TRIGGER_MENU_XPOS+121, TRIGGER_MENU_YPOS+185, 33, 22, 2);
+  }
+
+  //Set trigger color for the box behind the selected text
+  //display_set_fg_color(TRIGGER_COLOR);
+
+  //Check if trigger point is 25 50 75%
+  if(fpgasettings.settriggerpoint == scopesettings.samplecount / 4)//0-ch1
+  {
+    //Set channel color for the box behind the selected text
+    display_set_fg_color(LDARKBLUE_COLOR);
+    //1 so trigger color box behind CH1 text
+    display_fill_rounded_rect(TRIGGER_MENU_XPOS+70, TRIGGER_MENU_YPOS+185, 33, 22, 2);
+  }
+  else if(fpgasettings.settriggerpoint == scopesettings.samplecount / 2)//1-ch2
+  {
+    display_set_fg_color(DARKGREEN_COLOR);
+    //2 so trigger color box behind CH2 text
+    display_fill_rounded_rect(TRIGGER_MENU_XPOS+121, TRIGGER_MENU_YPOS+185, 33, 22, 2);//188
+  }
+  else if(fpgasettings.settriggerpoint == scopesettings.samplecount - 1000)
+  {
+    display_set_fg_color(LIGHTRED_COLOR);
+    //2 so trigger color box behind CH2 text
+    display_fill_rounded_rect(TRIGGER_MENU_XPOS+172, TRIGGER_MENU_YPOS+185, 33, 22, 2);//188
+  }
+
+   //Check if trigger point is 25%
+  if(fpgasettings.settriggerpoint == scopesettings.samplecount / 4)
+  {
+    //1 so black CH1 text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //2 so white or grey CH1 text
+    if((!scopesettings.waveviewmode))
+    {
+      //White text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+    else
+    {
+      //Grey text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+  }
+
+  //Display the 25% text
+  display_text(TRIGGER_MENU_XPOS+75, TRIGGER_MENU_YPOS+188, "25%");//191
+  //-----------------------------------------------------
+
+  //Check if trigger point is 50%
+  if(fpgasettings.settriggerpoint == scopesettings.samplecount / 2)
+  {
+    //2 so black CH2 text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //1 so white or grey CH2 text
+    if((!scopesettings.waveviewmode))
+    {
+      //White text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+    else
+    {
+      //Grey text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+  }
+
+  //Display the 50% text
+  display_text(TRIGGER_MENU_XPOS+126, TRIGGER_MENU_YPOS+188, "50%");
+  
+    //-----------------------------------------------------
+
+  //Check if trigger point is 75%
+  if(fpgasettings.settriggerpoint == scopesettings.samplecount - 1000)
+  {
+    // so black EXT text
+    display_set_fg_color(BLACK_COLOR);
+  }
+  else
+  {
+    //so white or grey EXT text
+    //if((!scopesettings.waveviewmode) && scopesettings.channel2.enable)
+    if((!scopesettings.waveviewmode))
+    {
+      //White text if in normal mode
+      display_set_fg_color(WHITE_COLOR);
+    }
+    else
+    {
+      //Grey text when in waveform view mode
+      display_set_fg_color(LIGHTGREY1_COLOR);
+    }
+  }
+
+  //Display the 75% text
+  display_text(TRIGGER_MENU_XPOS+177, TRIGGER_MENU_YPOS+188, "75%");
+}
+  
+
+//==============================================================================
+  
+void scope_hold_off_select(void)
+{
+ 
+ 
+}
+
+//==============================================================================
+
+void scope_always_trigger50_select(void)
+{
+  //Select the font for the texts
+  //display_set_font(&font_3); //treba? 21.11.2025
+
+  //Set dark grey color for the box behind the not selected text
+  //display_set_fg_color(DARKGREY_COLOR); //treba? 21.11.2025
+  
+  //Show the state (if always trige 50 on or off)
+  scope_display_slide_button(TRIGGER_MENU_XPOS + 140, TRIGGER_MENU_YPOS + 240, scopesettings.alwaystrigger50, GREEN_COLOR);//140 186
+}
+
+//==============================================================================
+
+void scope_trigger_symbol(int x, int y, uint32 color)
+{
+  tui_rect r[TUI_GLYPH_RECTS];
+  uint32   n, i;
+
+  //ui-type (ui-rows.md 2.5): the slot, 14 x 14 at x + 65, y + 19, in the colour the caller set (the chip's grey box, the
+  //menu's background), then the type's glyph (trig_ui.c, the mockups' pixels): the rising / falling edge for Edge, one
+  //full pulse of the polarity for Pulse, two short edges and one tall for Nth
+  display_fill_rect(x+65, y+19, TUI_GLYPH_SIZE, TUI_GLYPH_SIZE);
+  display_set_fg_color(color);
+
+  n = tui_glyph_rects(tui_glyph_kind(trig_ui.type, scopesettings.triggeredge), r);
+
+  for(i = 0; i < n; i++)
+    display_fill_rect(x + 65 + r[i].x, y + 19 + r[i].y, r[i].w, r[i].h);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_open_generator_menu(void)
+{
+  uint32 xstart;
+  uint32 xend;
+  
+  //Setup the menu in a separate buffer to be able to slide it onto the screen
+  display_set_screen_buffer(displaybuffertmp);//1 //display_set_source_buffer(displaybuffer1);//1
+
+  //Draw the background in dark grey
+  display_set_fg_color(DARKGREY_COLOR);
+
+  //Fill the background
+  display_fill_rect(GEN_MENU_XPOS, GEN_MENU_YPOS, GEN_MENU_WIDTH, GEN_MENU_HEIGHT);
+
+  //Draw the edge in a lighter grey
+  display_set_fg_color(LIGHTGREY_COLOR);
+
+  //Draw the edge
+  display_draw_rect(GEN_MENU_XPOS, GEN_MENU_YPOS, GEN_MENU_WIDTH, GEN_MENU_HEIGHT);
+  
+    //Line start and end x positions
+  xstart = GEN_MENU_XPOS + 10;
+  xend   = GEN_MENU_XPOS + GEN_MENU_WIDTH - 10;
+
+  //Two black lines between the settings step 56
+  display_set_fg_color(BLACK_COLOR);
+  display_draw_horz_line(102, xstart, xend);//
+  display_draw_horz_line(158, xstart, xend);//
+
+  //Main texts in white
+  display_set_fg_color(WHITE_COLOR);
+
+  //Select the font for the texts
+  display_set_font(&font_3);
+
+  //Display the texts
+  display_text(GEN_MENU_XPOS+10, GEN_MENU_YPOS+20,  "Power");//
+  display_text(GEN_MENU_XPOS+10, GEN_MENU_YPOS+76, "Freq");//
+  display_text(GEN_MENU_XPOS+10, GEN_MENU_YPOS+132, "Duty");//
+  
+   //display_copy_icon_use_colors ramik olkolo ikony generatora
+  //display_draw_rounded_rect(GEN_MENU_XPOS+77, GEN_MENU_YPOS+11, 30, 32, 2);
+  
+  //Background icon color dark grey
+  display_set_bg_color(DARKGREY_COLOR);
+  
+  //Display the icon with the set colors
+  //display_copy_icon_use_colors(Generator_menu_icon, GEN_MENU_XPOS+80, GEN_MENU_YPOS+15, 24, 24);//24*24176//+21 299
+  
+  //Display the icon with the set colors
+  //display_copy_icon_use_colors(trigger_50_percent_icon, GEN_MENU_XPOS+75, GEN_MENU_YPOS+184, 24, 24);
+
+  //Display the actual settings
+  gen_enable_select(); //gen_source_select();
+  gen_freq_select();
+  gen_duty_select();
+  
+  //Set source and target for getting it on the actual screen
+  display_set_source_buffer(displaybuffertmp);//1
+  display_set_screen_buffer((uint16 *)maindisplaybuffer);
+
+  //Slide the image onto the actual screen. The speed factor makes it start fast and end slow, Smaller value makes it slower.
+  //display_slide_top_rect_onto_screen(560, 46, 166, 246, 56415);//186
+  display_slide_top_rect_onto_screen(GEN_MENU_XPOS, GEN_MENU_YPOS, GEN_MENU_WIDTH, GEN_MENU_HEIGHT, 56415);
+}
+
+
+//==============================================================================
+void gen_enable_select(void) //genmenuopen
+{
+    //Select the font for the texts
+  //display_set_font(&font_3);
+
+  //Set dark grey color for the box behind the not selected text
+  //display_set_fg_color(DARKGREY_COLOR); //treba? 21.11.2025
+  
+     //extern uint32 a,b,c,d,e,f,g,h,i,j,k;
+  
+  // add source  interny - externy , ch1 and ch2
+  //display_text(GEN_MENU_XPOS+10, GEN_MENU_YPOS+356, "Source");//
+     
+  //Show the state (generator on or off)
+  scope_display_slide_button(TRIGGER_MENU_XPOS + 162, TRIGGER_MENU_YPOS + 17, fpgasettings.gen_enable, GREEN_COLOR);//135 upravitt na 140 aj 50% triger a button
+  
+}
+//==============================================================================
+void gen_freq_select(void)
+{  
+  //buffer for text frequency
+  char buffer[16];
+   
+  //Select the font for the texts
+  display_set_font(&font_3);
+
+  //Set dark grey color for the boxes behind the not selected texts
+  display_set_fg_color(DARKGREY_COLOR);
+  
+  //dark grey 
+  display_fill_rounded_rect(GEN_MENU_XPOS+65,  GEN_MENU_YPOS+73, 92, 22, 2);//69-129-88-22-2//65 17na74 47 22      
+  display_fill_rounded_rect(GEN_MENU_XPOS+165, GEN_MENU_YPOS+73, 42, 22, 2);//692 56
+      
+  display_set_fg_color(GREEN_COLOR);
+  display_draw_rounded_rect(GEN_MENU_XPOS+65,  GEN_MENU_YPOS+73, 92, 22, 2);
+  display_set_fg_color(GREY_COLOR);
+  display_draw_rounded_rect(GEN_MENU_XPOS+165, GEN_MENU_YPOS+73, 42, 22, 2);//692 56
+
+  //White normal text if in normal mode
+  display_set_fg_color(WHITE_COLOR);
+
+  make_freq_to_long_text(buffer, fpgasettings.gen_freq);
+  display_text(GEN_MENU_XPOS + 68, GEN_MENU_YPOS+76, buffer);
+
+  //Display the normal text
+  display_text(GEN_MENU_XPOS+169, GEN_MENU_YPOS+76, "1 kHz");//695 155 33
+}
+//==============================================================================
+void gen_duty_select(void)
+{  
+  //buffer for text frequency
+  char buffer[16];
+   
+  //Select the font for the texts
+  display_set_font(&font_3);
+  
+     //extern uint32 a,b,c,d,e,f,g,h,i,j,k;
+
+  //Set dark grey color for the boxes behind the not selected texts
+  display_set_fg_color(DARKGREY_COLOR);
+
+  display_fill_rounded_rect(GEN_MENU_XPOS+90,  GEN_MENU_YPOS+129, 42, 22, 2);//69-129-88-22-2//65 17na74 47 22      
+  display_fill_rounded_rect(GEN_MENU_XPOS+165, GEN_MENU_YPOS+129, 42, 22, 2);//692 56
+      
+  display_set_fg_color(YELLOW_COLOR);
+  //display_draw_rounded_rect(GEN_MENU_XPOS+65,  GEN_MENU_YPOS+129, 92, 22, 2);
+  display_draw_rounded_rect(GEN_MENU_XPOS+90,  GEN_MENU_YPOS+129, 42, 22, 2);//65//90
+  display_set_fg_color(GREY_COLOR);
+  display_draw_rounded_rect(GEN_MENU_XPOS+165, GEN_MENU_YPOS+129, 42, 22, 2);//692 56
+
+  //White normal text if in normal mode
+  display_set_fg_color(WHITE_COLOR);
+    
+    //fpgasettings.gen_duty = d;
+    //fpga_set_generator_duty(fpgasettings.gen_duty);  //in Hz
+
+  make_value_to_text(buffer, fpgasettings.gen_duty, '%');
+  display_text(GEN_MENU_XPOS + 95, GEN_MENU_YPOS+132, buffer);//70
+
+  //Display the normal text
+  display_text(GEN_MENU_XPOS+175, GEN_MENU_YPOS+132, "50%");//175
+//display_text(GEN_MENU_XPOS+169, GEN_MENU_YPOS+76,  "1 kHz");//695 155 33
+  
+}
+//fw 0.2.55: the rows come from ui_settings.h: Screen brightness, Grid brightness, File message timeout, Time and date
+//(with a clock module), Other settings (the Settings screen). fw 0.2.59: the interim Baseline calibration row went to
+//Diagnostics (Calibrate)
+static int sys_fo_rtc(void)
+{
+  return pc_glue_ui_has(PC_FEAT_RTC);
+}
+
+void scope_open_system_settings_menu(void)
+{
+  uint8 ids[UI_FO_MAX_ROWS];
+  int   i, n = ui_fo_rows(sys_fo_rtc(), ids);
+
+  //Setup the menu in a separate buffer to be able to slide it onto the screen
+  display_set_screen_buffer(displaybuffertmp);
+
+  //Draw the background in dark grey
+  display_set_fg_color(DARKGREY_COLOR);
+
+  //Fill the background
+  display_fill_rect(SYSTEM_MENU_XPOS, SYSTEM_MENU_YPOS, SYSTEM_MENU_WIDTH, SYSTEM_MENU_HEIGHT);
+
+  //Draw the edge in a lighter grey
+  display_set_fg_color(LIGHTGREY_COLOR);
+
+  //Draw the edge
+  display_draw_rect(SYSTEM_MENU_XPOS, SYSTEM_MENU_YPOS, SYSTEM_MENU_WIDTH, SYSTEM_MENU_HEIGHT);
+
+  //Black lines between the rows, on the last line of every row but the last
+  display_set_fg_color(BLACK_COLOR);
+
+  for(i=1;i<n;i++)
+  {
+    display_draw_horz_line(SYSTEM_MENU_YPOS + i * UI_FO_PITCH - 1, SYSTEM_MENU_XPOS+9, SYSTEM_MENU_XPOS+235);
+  }
+
+  //Display the menu items
+  scope_system_settings_screen_brightness_item(0);
+  scope_system_settings_grid_brightness_item(0);
+
+  if(sys_fo_rtc())
+    scope_system_settings_RTC_settings_item(0);
+
+  scope_system_settings_other_settings_item(0);
+
+  //Set source and target for getting it on the actual screen
+  display_set_source_buffer(displaybuffertmp);
+  display_set_screen_buffer((uint16 *)maindisplaybuffer);
+
+  //Slide the image onto the actual screen. The speed factor makes it start fast and end slow, Smaller value makes it slower.
+  display_slide_left_rect_onto_screen(SYSTEM_MENU_XPOS, SYSTEM_MENU_YPOS, SYSTEM_MENU_WIDTH, SYSTEM_MENU_HEIGHT, 63039);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_system_settings_screen_brightness_item(int mode)
+{
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Active so yellow background
+    display_set_fg_color(YELLOW_COLOR);
+  }
+
+  //Draw the background
+  display_fill_rounded_rect(SYSTEM_MENU_XPOS+9, 58, 226, 36, 3);//159 59 226 36 3
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    display_set_bg_color(DARKGREY_COLOR);
+  }
+  else
+  {    
+    //Active so black foreground and yellow background (fw 0.2.68: the slider shows the brightness as it is, 100 % after
+    //the sun; 1.00o5 left max-light mode here)
+    display_set_fg_color(BLACK_COLOR);
+    display_set_bg_color(YELLOW_COLOR);
+  }
+
+  //Display the icon with the set colors
+  display_copy_icon_use_colors(screen_brightness_icon, SYSTEM_MENU_XPOS+21, 64, 24, 24);
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(231, 60, "Screen");
+  display_text(220, 76, "brightness");
+
+  //Show the actual setting
+  scope_system_settings_screen_brightness_value();
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_system_settings_screen_brightness_value(void)
+{
+  //buffer for text 
+  char buffer[16];
+  
+  //Draw the yellow background
+  display_set_fg_color(YELLOW_COLOR);
+  display_fill_rounded_rect(328, 67, 36, 16, 2);   //font 2
+  //display_fill_rounded_rect(325, 66, 54, 20, 2);    // font 5
+  
+  //convert number to text with %
+  make_value_to_text(buffer, scopesettings.screenbrightness, '%');
+
+  //Display the number with  black color
+  display_set_font(&font_2);//5
+  display_set_fg_color(BLACK_COLOR);
+  display_text(330, 68, buffer); 
+  //display_text(325, 64, buffer); //font 5
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_system_settings_grid_brightness_item(int mode)
+{
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so dark grey background
+    display_set_fg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Active so yellow background
+    display_set_fg_color(YELLOW_COLOR);
+  }
+
+  //Draw the background
+  display_fill_rounded_rect(SYSTEM_MENU_XPOS+9, 116, 226, 36, 3);
+
+  //Check if inactive or active
+  if(mode == 0)
+  {
+    //Inactive so white foreground and grey background
+    display_set_fg_color(WHITE_COLOR);
+    display_set_bg_color(DARKGREY_COLOR);
+  }
+  else
+  {
+    //Active so black foreground and yellow background
+    display_set_fg_color(BLACK_COLOR);
+    display_set_bg_color(YELLOW_COLOR);
+  }
+
+  //Display the icon with the set colors
+  display_copy_icon_use_colors(grid_brightness_icon, SYSTEM_MENU_XPOS+21, 122, 24, 24);
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(240, 118, "Grid");
+  display_text(220, 134, "brightness");
+
+  //Show the actual setting
+  scope_system_settings_grid_brightness_value();
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_system_settings_grid_brightness_value(void)
+{
+  //buffer for text 
+  char buffer[16];
+  
+  //Draw the yellow background
+  display_set_fg_color(YELLOW_COLOR);
+  display_fill_rounded_rect(328, 124, 36, 16, 2);   //font 2
+  //display_fill_rounded_rect(325, 123, 54, 20, 2);    // font 5
+  
+  //convert number to text with %
+  make_value_to_text(buffer, scopesettings.gridbrightness, '%');
+
+  //Display the number with  black color
+  display_set_font(&font_2);//5
+  display_set_fg_color(BLACK_COLOR);
+  display_text(330, 125, buffer); 
+  //display_text(325, 121, buffer); //font 5
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+//A fold-out row (fw 0.2.55): 1.00o5's 226 x 36 box 12 px into the 59 px row, yellow while active, the icon at the left,
+//one or two 16 px text lines centred at x 256, and at the right either the value in a yellow chip (as the brightness
+//rows) or the arrow of a row that opens something
+static void sys_fo_row(int id, int mode, const uint8 *icon, uint32 iconh, const char *l1, const char *l2, const char *chip)
+{
+  uint32 y = ui_fo_row_top(sys_fo_rtc(), id);
+  uint32 w;
+
+  display_set_fg_color(mode ? YELLOW_COLOR : DARKGREY_COLOR);
+  display_fill_rounded_rect(SYSTEM_MENU_XPOS+9, y+12, 226, 36, 3);
+
+  display_set_fg_color(mode ? BLACK_COLOR : WHITE_COLOR);
+  display_set_bg_color(mode ? YELLOW_COLOR : DARKGREY_COLOR);
+  display_copy_icon_use_colors(icon, SYSTEM_MENU_XPOS+21, y+18, 24, iconh);
+
+  if(!chip)
+    display_copy_icon_use_colors(Right_drop_menu_icon, SYSTEM_MENU_XPOS+202, y+18, 24, 24);
+
+  display_set_font(&font_3);
+
+  if(l2)
+  {
+    display_text(256 - ui_text_width(&font_3, l1) / 2, y+14, (int8 *)l1);
+    display_text(256 - ui_text_width(&font_3, l2) / 2, y+30, (int8 *)l2);
+  }
+  else
+  {
+    display_text(256 - ui_text_width(&font_3, l1) / 2, y+22, (int8 *)l1);
+  }
+
+  if(chip)
+  {
+    w = ui_text_width(&font_2, chip) + 6;
+
+    if(w < 36)
+      w = 36;
+
+    display_set_fg_color(YELLOW_COLOR);
+    display_fill_rounded_rect(328, y+21, w, 16, 2);
+    display_set_font(&font_2);
+    display_set_fg_color(BLACK_COLOR);
+    display_text(328 + (w - ui_text_width(&font_2, chip)) / 2, y+22, (int8 *)chip);
+  }
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+//Other settings: opens the full Settings screen (ui_settings_ui.c)
+void scope_system_settings_other_settings_item(int mode)
+{
+  sys_fo_row(UI_FO_OTHER, mode, Other_settings_icon, 24, "Other", "settings", 0);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+//Time and date: opens 1.00o5's editor beside the fold-out (hours .. year, RTC On/Off)
+void scope_system_settings_RTC_settings_item(int mode)
+{
+  sys_fo_row(UI_FO_TIME, mode, RTC_icon, 24, "Time and date", 0, 0);
+
+  //Read time for RTC
+  get_fattime();
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_open_RTC_settings_menu(void)
+{
+  int y;
+
+  //Setup the menu in a separate buffer to be able to slide it onto the screen
+  display_set_screen_buffer(displaybuffertmp);
+
+  //Draw the background in dark grey
+  display_set_fg_color(DARKGREY_COLOR);
+
+  //Fill the background
+  display_fill_rect(RTC_MENU_XPOS, RTC_MENU_YPOS, RTC_MENU_WIDTH, RTC_MENU_HEIGHT);//150  46 244 353
+
+  //Draw the edge in a lighter grey
+  display_set_fg_color(LIGHTGREY_COLOR);
+
+  //Draw the edge
+  display_draw_rect(RTC_MENU_XPOS, RTC_MENU_YPOS, RTC_MENU_WIDTH, RTC_MENU_HEIGHT);//46 413 353
+
+  //Five black lines between the settings
+  display_set_fg_color(BLACK_COLOR);
+
+  for(y=163;y<410;y+=59)//104 350
+  {
+    display_draw_horz_line(y, 404, 585);//159 385 630
+  }
+
+  //Display the menu items
+  scope_system_settings_hour_item();
+  scope_system_settings_minute_item();
+  scope_system_settings_day_item();
+  scope_system_settings_month_item();
+  scope_system_settings_year_item();
+  scope_system_settings_ONOFF_RTC_item();
+
+  //Set source and target for getting it on the actual screen
+  display_set_source_buffer(displaybuffertmp);
+  display_set_screen_buffer((uint16 *)maindisplaybuffer);
+
+  //Slide the image onto the actual screen. The speed factor makes it start fast and end slow, Smaller value makes it slower.
+  display_slide_left_rect_onto_screen(RTC_MENU_XPOS, RTC_MENU_YPOS, RTC_MENU_WIDTH, RTC_MENU_HEIGHT, 63039);//46 244 353
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_system_settings_hour_item(void)
+{
+  //Grey color for inactive button
+  display_set_fg_color(GREY_COLOR);
+  
+  //Draw the body of the button < and >
+  display_fill_rounded_rect(415, 115, 35, 35, 2);//739 5 51 50
+  display_fill_rounded_rect(540, 115, 35, 35, 2);//739 5 51 50
+
+  //Draw the edge
+  display_set_fg_color(LIGHTGREY1_COLOR);
+  display_draw_rounded_rect(415, 115, 35, 35, 2);
+  display_draw_rounded_rect(540, 115, 35, 35, 2);
+
+  display_set_fg_color(WHITE_COLOR);
+  display_set_bg_color(GREY_COLOR);
+  
+  //Display the icon with the set colors
+  display_copy_icon_use_colors(Left_icon, 423, 120, 24, 24);
+  display_copy_icon_use_colors(Right_icon, 544, 120, 24, 24);
+  
+  //Set the colors for white foreground and gray background
+   display_set_bg_color(DARKGREY_COLOR);
+   
+  //Display the text
+  display_set_font(&font_3);
+  display_text(476, 119, "Hours");//475
+
+  //Show the state
+  scope_system_settings_hour_item_value();
+}
+void scope_system_settings_hour_item_value(void)
+{
+  //Draw the gray background
+  display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rect(488, 136, 32, 15);
+  
+  //Set the colors for white foreground and gray background
+  display_set_fg_color(WHITE_COLOR);
+  display_set_bg_color(DARKGREY_COLOR);
+
+   //Display the text
+  display_set_font(&font_3);
+  readnameRTC();
+  display_decimal(488, 136, hour);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_system_settings_minute_item(void)
+{
+  //Grey color for inactive button
+  display_set_fg_color(GREY_COLOR);
+  
+  //Draw the body of the button < and >
+  display_fill_rounded_rect(415, 174, 35, 35, 2);//739 5 51 50
+  display_fill_rounded_rect(540, 174, 35, 35, 2);//739 5 51 50
+
+  //Draw the edge
+  display_set_fg_color(LIGHTGREY1_COLOR);
+  display_draw_rounded_rect(415, 174, 35, 35, 2);
+  display_draw_rounded_rect(540, 174, 35, 35, 2);
+
+  display_set_fg_color(WHITE_COLOR);
+  display_set_bg_color(GREY_COLOR);
+  
+  //Display the icon with the set colors
+  display_copy_icon_use_colors(Left_icon, 423, 179, 24, 24);
+  display_copy_icon_use_colors(Right_icon, 544, 179, 24, 24);
+  
+  //Set the colors for white foreground and gray background
+   display_set_bg_color(DARKGREY_COLOR);
+   
+  //Display the text
+  display_set_font(&font_3);
+  display_text(471, 178, "Minutes");//475
+
+  //Show the state
+  scope_system_settings_minute_item_value();
+}
+void scope_system_settings_minute_item_value(void)
+{
+  //Draw the gray background
+  display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rect(488, 195, 32, 15);
+  
+  //Set the colors for white foreground and gray background
+  display_set_fg_color(WHITE_COLOR);
+  display_set_bg_color(DARKGREY_COLOR);
+
+   //Display the text
+  display_set_font(&font_3);
+  readnameRTC();
+  display_decimal(488, 195, minute);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_system_settings_day_item(void)
+{
+  //Grey color for inactive button
+  display_set_fg_color(GREY_COLOR);
+  
+  //Draw the body of the button < and >
+  display_fill_rounded_rect(415, 233, 35, 35, 2);//739 5 51 50
+  display_fill_rounded_rect(540, 233, 35, 35, 2);//739 5 51 50
+
+  //Draw the edge
+  display_set_fg_color(LIGHTGREY1_COLOR);
+  display_draw_rounded_rect(415, 233, 35, 35, 2);
+  display_draw_rounded_rect(540, 233, 35, 35, 2);
+
+  display_set_fg_color(WHITE_COLOR);
+  display_set_bg_color(GREY_COLOR);
+  
+  //Display the icon with the set colors
+  display_copy_icon_use_colors(Left_icon, 423, 238, 24, 24);
+  display_copy_icon_use_colors(Right_icon, 544, 238, 24, 24);
+  
+  //Set the colors for white foreground and gray background
+   display_set_bg_color(DARKGREY_COLOR);
+   
+  //Display the text
+  display_set_font(&font_3);
+  display_text(483, 237, "Day");//475
+
+  //Show the state
+  scope_system_settings_day_item_value();
+}
+void scope_system_settings_day_item_value(void)
+{
+  //Draw the gray background
+  display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rect(488, 254, 32, 15);
+  
+  //Set the colors for white foreground and gray background
+  display_set_fg_color(WHITE_COLOR);
+  display_set_bg_color(DARKGREY_COLOR);
+
+   //Display the text
+  display_set_font(&font_3);
+  readnameRTC();
+  display_decimal(488, 254, day);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_system_settings_month_item(void)
+{
+  //Grey color for inactive button
+  display_set_fg_color(GREY_COLOR);
+  
+  //Draw the body of the button < and >
+  display_fill_rounded_rect(415, 291, 35, 35, 2);//739 5 51 50
+  display_fill_rounded_rect(540, 291, 35, 35, 2);//739 5 51 50
+
+  //Draw the edge
+  display_set_fg_color(LIGHTGREY1_COLOR);
+  display_draw_rounded_rect(415, 291, 35, 35, 2);
+  display_draw_rounded_rect(540, 291, 35, 35, 2);
+
+  display_set_fg_color(WHITE_COLOR);
+  display_set_bg_color(GREY_COLOR);
+  
+  //Display the icon with the set colors
+  display_copy_icon_use_colors(Left_icon, 423, 296, 24, 24);
+  display_copy_icon_use_colors(Right_icon, 544, 296, 24, 24);
+  
+  //Set the colors for white foreground and gray background
+   display_set_bg_color(DARKGREY_COLOR);
+ 
+  //Display the text
+  display_set_font(&font_3);
+  display_text(475, 295, "Month");//241
+
+  //Show the state
+  scope_system_settings_month_item_value();
+}
+void scope_system_settings_month_item_value(void)
+{
+  //Draw the gray background
+  display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rect(488, 312, 32, 15);
+  
+  //Set the colors for white foreground and gray background
+  display_set_fg_color(WHITE_COLOR);
+  display_set_bg_color(DARKGREY_COLOR);
+
+   //Display the text
+  display_set_font(&font_3);
+  readnameRTC();
+  display_decimal(488, 312, month);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_system_settings_year_item(void)
+{
+  //Grey color for inactive button
+  display_set_fg_color(GREY_COLOR);
+  
+  //Draw the body of the button < and >
+  display_fill_rounded_rect(415, 350, 35, 35, 2);//739 5 51 50
+  display_fill_rounded_rect(540, 350, 35, 35, 2);//739 5 51 50
+
+  //Draw the edge
+  display_set_fg_color(LIGHTGREY1_COLOR);
+  display_draw_rounded_rect(415, 350, 35, 35, 2);
+  display_draw_rounded_rect(540, 350, 35, 35, 2);
+
+  display_set_fg_color(WHITE_COLOR);
+  display_set_bg_color(GREY_COLOR);
+  
+  //Display the icon with the set colors
+  display_copy_icon_use_colors(Left_icon, 423, 355, 24, 24);
+  display_copy_icon_use_colors(Right_icon, 544, 355, 24, 24);
+  
+  //Set the colors for white foreground and gray background
+  display_set_bg_color(DARKGREY_COLOR);
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(481, 354, "Year");//241
+  display_text(481, 371, "20");
+  //Show the state
+  scope_system_settings_year_item_value();
+}
+void scope_system_settings_year_item_value(void)
+{
+  //char buffer_time_date[]={'2','0','2','3',0}; 
+     //Draw the gray background
+  display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rect(495, 371, 32, 15);
+  
+  //Set the colors for white foreground and gray background
+  display_set_fg_color(WHITE_COLOR);
+  display_set_bg_color(DARKGREY_COLOR);
+
+   //Display the text
+  display_set_font(&font_3);
+  readnameRTC();
+  display_decimal(496, 371, year);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_system_settings_ONOFF_RTC_item(void)
+{
+  //Set the colors for white foreground and grey background
+  display_set_fg_color(WHITE_COLOR);
+  display_set_bg_color(DARKGREY_COLOR);
+
+  //Display the text
+  display_set_font(&font_3);
+  display_text(415, 420, "RTC On/Off");//410 241
+
+  //Show the state
+  scope_display_slide_button(530, 419, onoffRTC, GREEN_COLOR);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_show_Input_calibration_fail(void)
+{
+  //Draw the background in white
+  display_set_fg_color(WHITE_COLOR);
+  display_fill_rounded_rect(395, 222, 198, 58, 3);
+
+  //Draw the edge in a lighter grey
+  display_set_fg_color(LIGHTGREY_COLOR);
+  display_draw_rounded_rect(395, 222, 199, 59, 3);
+
+  //Display the text in red
+  display_set_fg_color(RED_COLOR);
+  display_set_font(&font_3);
+  
+  display_text(440, 233, "Calibration failed");//435
+  //display_text(470, 255, "Try again");//475
+  display_text(437, 255, "PLS Reset values !");//475
+}
+
+//-*******************************************************************************
+//----------------------------------------------------------------------------------------------------------------------------------
+/*
+void scope_open_t_cursor_menu(void)
+{
+  //int item;
+  //int channel;
+
+  //Setup the menu in a separate buffer to be able to slide it onto the screen
+  display_set_screen_buffer(displaybuffertmp);//1
+
+  //Draw the background in dark grey
+  display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rect(677, 185, 50, 50);
+
+  //Draw the edge in black
+  //display_set_fg_color(BLACK_COLOR);
+  display_set_fg_color(WHITE_COLOR);
+  display_draw_rect(677, 185, 50, 50);
+  
+  //Set source and target for getting it on the actual screen
+  display_set_source_buffer(displaybuffertmp);
+  display_set_screen_buffer((uint16 *)maindisplaybuffer);
+
+  //Slide the image onto the actual screen. The speed factor makes it start fast and end slow, Smaller value makes it slower.
+  display_slide_right_rect_onto_screen(677, 185, 50, 50, 46);//449
+}
+*/
+//----------------------------------------------------------------------------------------------------------------------------------
+/*
+void scope_open_v_cursor_menu(void)
+{
+  //int item;
+  //int channel;
+
+  //Setup the menu in a separate buffer to be able to slide it onto the screen
+  display_set_screen_buffer(displaybuffertmp);//1
+
+  //Draw the background in dark grey
+  display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rect(677, 245, 50, 50);
+
+  //Draw the edge in black
+  //display_set_fg_color(BLACK_COLOR);
+  display_set_fg_color(WHITE_COLOR);
+  display_draw_rect(677, 245, 50, 50);
+  
+  //Set source and target for getting it on the actual screen
+  display_set_source_buffer(displaybuffertmp);
+  display_set_screen_buffer((uint16 *)maindisplaybuffer);
+
+  //Slide the image onto the actual screen. The speed factor makes it start fast and end slow, Smaller value makes it slower.
+  display_slide_right_rect_onto_screen(677, 245, 50, 50, 46);//449
+}
+*/
+//----------------------------------------------------------------------------------------------------------------------------------
+
+//fw 0.2.65 (Measurements v2): the MEASURES menu of the current mode (ui_meas.h): a title band with the mode's name, then
+//44 px rows. Scope: the sources (the channel, its reference traces), Select All / Clear / Hide, the twelve items per
+//channel. Spectrum: the channel label, Select All / Clear, the four items per channel, the view's four items across the
+//whole width. Drawn in 1.00o5's look: dark grey, a white edge, black separators (the box is filled black, the cells over
+//it), a double white line between the channels, chosen names white and the others grey, the source and action cells in
+//the block's source colour with black text, Hide orange (the active colour) while the block is hidden. A chosen item
+//shows its place in the row at its top left.
+int scope_measures_mode(void)
+{
+  //fw 0.2.69: Frequency response has its own list (bode_ui.h)
+  if(ctrl_page_spectrum() == 2)
+    return UI_MS_BODE;
+
+  return ctrl_page_spectrum() ? UI_MS_SPECTRUM : UI_MS_SCOPE;
+}
+
+uint8 *scope_measures_ranks(int mode, int group)
+{
+  if(mode == UI_MS_BODE)
+    return bode_view_ms_ranks();
+
+  if(mode == UI_MS_SPECTRUM)
+    return spectrum_cards()->rank[(group < UI_MS_SP_GROUPS) ? group : 0];
+
+  return scopesettings.measuresstate[group & 1];
+}
+
+int scope_measures_list_len(int mode, int group)
+{
+  if(mode == UI_MS_BODE)
+    return BU_MS_COUNT;
+
+  //fw 0.2.84: the Spectrum's view group has five items (Capture), a channel's four
+  return (mode == UI_MS_SPECTRUM) ? ui_ms_sp_len(group) : UI_MEAS_COUNT;
+}
+
+//Colour of source src (0 the channel, 1..4 its reference traces) of channel block ch
+static uint32 scope_measures_color(int ch, int src)
+{
+  static PCHANNELSETTINGS const refs[2][4] =
+  {
+    { &scopesettings.ch_ref1, &scopesettings.ch_ref2, &scopesettings.ch_ref3, &scopesettings.ch_ref4 },
+    { &scopesettings.ch_ref5, &scopesettings.ch_ref6, &scopesettings.ch_ref7, &scopesettings.ch_ref8 }
+  };
+
+  if((src < 1) || (src > 4))
+    return ch ? CHANNEL2_COLOR : CHANNEL1_COLOR;
+
+  return refs[ch & 1][src - 1]->color;
+}
+
+static void scope_measures_cell_text(const ui_msm_cell *c, const FONTDATA *font, const char *text)
+{
+  display_set_font((PFONTDATA)font);
+  display_text(c->x + (c->w - ui_text_width(font, text)) / 2, c->y + (c->h - ((font == &font_3) ? 16 : 13)) / 2,
+               (int8 *)text);
+}
+
+void scope_measures_menu_cell(int mode, const ui_msm_cell *c)
+{
+  int    ch  = c->group & 1;
+  int    src = (mode == UI_MS_SCOPE) ? (ch ? scopesettings.source2_measures : scopesettings.source1_measures) : 0;
+  uint32 color = (mode == UI_MS_BODE) ? 0x00A0A0A0 : scope_measures_color(ch, src);     //fw 0.2.69: neutral grey
+  uint8 *rank;
+  char   num[4];
+
+  switch(c->what)
+  {
+    case UI_MSC_SOURCE:
+      if(c->index == src)
+      {
+        display_set_fg_color(color);
+        display_fill_rect(c->x, c->y, c->w, c->h);
+        display_set_fg_color(BLACK_COLOR);
+      }
+      else
+      {
+        display_set_fg_color(DARKGREY_COLOR);
+        display_fill_rect(c->x, c->y, c->w, c->h);
+        display_set_fg_color(GREY_COLOR);
+      }
+
+      scope_measures_cell_text(c, &font_2, ui_msm_text(mode, c));
+      break;
+
+    case UI_MSC_HIDE:
+      if(ch ? scopesettings.hide_values_CH2 : scopesettings.hide_values_CH1)
+        color = ITEM_ACTIVE_COLOR;
+      //fall through
+    case UI_MSC_ALL:
+    case UI_MSC_CLEAR:
+    case UI_MSC_LABEL:
+      display_set_fg_color(color);
+      display_fill_rect(c->x, c->y, c->w, c->h);
+      display_set_fg_color(BLACK_COLOR);
+      scope_measures_cell_text(c, &font_2, ui_msm_text(mode, c));
+      break;
+
+    case UI_MSC_EMPTY:
+      display_set_fg_color(DARKGREY_COLOR);
+      display_fill_rect(c->x, c->y, c->w, c->h);
+      break;
+
+    case UI_MSC_ITEM:
+      rank = scope_measures_ranks(mode, c->group);
+
+      display_set_fg_color(DARKGREY_COLOR);
+      display_fill_rect(c->x, c->y, c->w, c->h);
+
+      display_set_fg_color(rank[c->index] ? WHITE_COLOR : GREY_COLOR);
+      scope_measures_cell_text(c, &font_3, ui_msm_text(mode, c));
+
+      if(rank[c->index])
+      {
+        num[0] = (rank[c->index] >= 10) ? (char)('0' + rank[c->index] / 10) : (char)('0' + rank[c->index]);
+        num[1] = (rank[c->index] >= 10) ? (char)('0' + rank[c->index] % 10) : 0;
+        num[2] = 0;
+
+        display_set_font(&font_2);
+        display_set_fg_color(LIGHTGREY2_COLOR);
+        display_text(c->x + 4, c->y + 2, (int8 *)num);
+      }
+      break;
+
+    default:
+      break;
+  }
+}
+
+//Draws the whole menu into the current screen buffer
+void scope_measures_menu_draw(int mode)
+{
+  ui_msm_cell cells[UI_MSM_CELLS_MAX];
+  uint32 top = ui_msm_top(mode), h = ui_msm_height(mode), chan_bottom;
+  int    n, i;
+
+  //Black under everything: what the cells and the title band leave free are the separators
+  display_set_fg_color(BLACK_COLOR);
+  display_fill_rect(UI_MSM_X, top, UI_MSM_W, h);
+
+  display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rect(UI_MSM_X + 1, top + 1, UI_MSM_W - 2, UI_MSM_TITLE_H);
+
+  display_set_font(&font_3);
+  display_set_fg_color(WHITE_COLOR);
+  display_text(UI_MSM_X + (UI_MSM_W - ui_text_width(&font_3, ui_msm_title(mode))) / 2, top + 7, (int8 *)ui_msm_title(mode));
+
+  n = ui_msm_cells(mode, cells);
+
+  for(i = 0; i < n; i++)
+    scope_measures_menu_cell(mode, &cells[i]);
+
+  //The edge, and the double line between the channels down through their rows
+  chan_bottom = (mode == UI_MS_SPECTRUM) ? top + 1 + UI_MSM_TITLE_H + 2 * (UI_MSM_ROW_H + 1) : top + h - 1;
+
+  display_set_fg_color(WHITE_COLOR);
+  display_draw_rect(UI_MSM_X, top, UI_MSM_W, h);
+  if(mode != UI_MS_BODE)
+  {
+    display_draw_vert_line(480, top + 1 + UI_MSM_TITLE_H + 1, chan_bottom);
+    display_draw_vert_line(481, top + 1 + UI_MSM_TITLE_H + 1, chan_bottom);
+  }
+}
+
+void scope_open_measures_menu(void)
+{
+  int mode = scope_measures_mode();
+
+  //Setup the menu in a separate buffer to be able to slide it onto the screen
+  display_set_screen_buffer(displaybuffertmp);
+
+  scope_measures_menu_draw(mode);
+
+  //Set source and target for getting it on the actual screen
+  display_set_source_buffer(displaybuffertmp);
+  display_set_screen_buffer((uint16 *)maindisplaybuffer);
+
+  //Slide the image onto the actual screen. The speed factor makes it start fast and end slow, Smaller value makes it slower.
+  display_slide_right_rect_onto_screen(UI_MSM_X, ui_msm_top(mode), UI_MSM_W, ui_msm_height(mode), 75646);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_open_slider(uint16 xpos, uint16 ypos, uint8 position)
+{
+  //Save the screen under the screen brightness slider
+  display_set_destination_buffer(displaybuffer3);//2
+  display_copy_rect_from_screen(xpos, ypos, 331, 58);
+
+  //Setup the slider menu in a separate buffer to be able to slide it onto the screen
+  display_set_screen_buffer(displaybuffertmp);
+
+  //Draw the background in dark grey
+  display_set_fg_color(DARKGREY_COLOR);
+
+  //Fill the background
+  display_fill_rect(xpos, ypos, 331, 58);
+
+  //Draw the edge in a lighter grey
+  display_set_fg_color(LIGHTGREY_COLOR);
+
+  //Draw the edge
+  display_draw_rect(xpos, ypos, 331, 58);
+
+  //Display the actual slider
+  scope_display_slider(xpos, ypos, position);
+
+  //Set source and target for getting it on the actual screen
+  display_set_source_buffer(displaybuffertmp);
+  display_set_screen_buffer((uint16 *)maindisplaybuffer);
+
+  //Slide the image onto the actual screen. The speed factor makes it start fast and end slow, Smaller value makes it slower.
+  display_slide_left_rect_onto_screen(xpos, ypos, 331, 58, 63039);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_display_slider(uint16 xpos, uint16 ypos, uint8 position)
+{
+  uint16 x = xpos + 20;
+  uint16 y = ypos + 24;
+  uint16 w = (291 * position) / 100;
+  uint16 ys = ypos + 23;
+  uint16 ye = ypos + 35;
+
+  //Clear the background first
+  display_set_fg_color(DARKGREY_COLOR);
+  display_fill_rect(xpos + 8, ypos + 17, 315, 24);
+
+  //Draw the first part of the slider bar in a yellow color
+  display_set_fg_color(YELLOW_COLOR);
+  display_fill_rounded_rect(x, y, w, 10, 2);
+
+  //Adjust positions for the grey part
+  x += w;
+  w  = 291 - w;
+
+  //Draw the last part of the slider bar in a light grey color
+  display_set_fg_color(0x00666666);
+  display_fill_rounded_rect(x, y, w, 10, 2);
+
+  //Adjust positions for drawing the knob
+  x -= 11;
+  y -= 6;
+
+  //Draw the knob
+  display_set_fg_color(0x00AAAAAA);
+  display_fill_rounded_rect(x, y, 22, 22, 2);
+
+  //Draw the black lines on the knob
+  display_set_fg_color(BLACK_COLOR);
+  display_draw_vert_line(x +  6, ys, ye);
+  display_draw_vert_line(x + 11, ys, ye);
+  display_draw_vert_line(x + 16, ys, ye);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+int32 scope_move_slider(uint16 xpos, uint16 ypos, uint8 *position)
+{
+  uint16 xs = xpos + 20;
+  uint16 value;
+  int16 filter = xtouch - prevxtouch;
+
+  //Check if update needed
+  if((filter > -3) && (filter < 3))
+  {
+    //When change in movement less the absolute 3 don't process
+    return(0);
+  }
+
+  //Save for next filter check
+  prevxtouch = xtouch;
+
+  //Make sure it stays in allowed range
+  if(xtouch <= xs)
+  {
+    //Below slider keep it on 0
+    value = 0;
+  }
+  else if(xtouch >= (xpos + 311))
+  {
+    //Above slider keep it on max
+    value = 100;
+  }
+  else
+  {
+    //Based on xtouch position calculate a new position from 0 to 100
+    value = ((xtouch - xs) * 100) / 291;
+  }
+
+  //Update the position variable
+  *position = value;
+
+  //Show the new position on screen
+  scope_display_slider(xpos, ypos, value);
+
+  //Signal there is change
+  return(1);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_display_slide_button(uint16 xpos, uint16 ypos, uint8 state, uint32 color)
+{
+  uint16 linex      = xpos + 9;//8
+  uint16 lineystart = ypos + 6;//6
+  uint16 lineyend   = ypos + 14;//15
+  uint16 buttonx    = xpos + 4;
+  uint32 edgecolor  = GREY_COLOR;
+  uint32 fillcolor  = 0x00888888;
+
+  if(state == 1)
+  {
+    //Displace the lines and button by 19 pixels
+    linex   += 17;//19
+    buttonx += 17;//19
+
+    //Set the enabled colors
+    //edgecolor  = 0x00008800;
+    //fillcolor  = GREEN_COLOR;
+    edgecolor = color-0x7700;
+    fillcolor  = color;
+    
+  }
+
+  //Draw the background
+  display_set_fg_color(fillcolor);
+  display_fill_rounded_rect(xpos, ypos, 45, 21, 2);
+
+  //Draw the edge
+  display_set_fg_color(edgecolor);
+  display_draw_rounded_rect(xpos, ypos, 45, 21, 2);
+
+  //Draw button in dark grey
+  display_set_fg_color(GREY_COLOR);
+  display_fill_rect(buttonx, ypos + 4, 20, 13);//19 13
+
+  //Draw lines in black
+  display_set_fg_color(BLACK_COLOR);
+  display_draw_vert_line(linex,     lineystart, lineyend);
+  display_draw_vert_line(linex + 3, lineystart, lineyend);
+  display_draw_vert_line(linex + 6, lineystart, lineyend);
+  display_draw_vert_line(linex + 9, lineystart, lineyend);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_boot_button(uint16 xpos, uint16 ypos)
+{
+  uint8 tmp;   
+  
+  //type firmware to view
+  tmp = (boot_menu_start & 0x03);
+
+  //Set so color
+  if (tmp == 0) display_set_fg_color(GREEN_COLOR);    //Peco
+  if (tmp == 1) display_set_fg_color(BLUE_COLOR);     //fnirsi    
+  if (tmp == 2) display_set_fg_color(ORANGE_COLOR);   //FEL mode
+
+  //Draw the background
+  display_fill_rounded_rect(xpos, ypos, 46, 22, 2);
+
+  //Black text
+  display_set_fg_color(BLACK_COLOR);
+
+  //Display the text
+  display_set_font(&font_2);//3
+  if (tmp == 0) display_text(xpos + 10, ypos + 4, "PECO"); else
+  if (tmp == 1) display_text(xpos + 5,  ypos + 4, "FNIRSI"); else
+  if (tmp == 2) display_text(xpos + 2,  ypos + 4, "FELmod");
+}
+//----------------------------------------------------------------------------------------------------------------------------------
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_display_error(void)
+{
+  int16  x = WIN2_XPOS + 10;
+  
+  //Save the screen rectangle where the menu will be displayed
+  //display_set_destination_buffer(displaybuffertmp);
+  display_set_destination_buffer(displaybuffer3);
+  display_copy_rect_from_screen(WIN2_XPOS, WIN2_YPOS, WIN2_WIDTH, WIN2_HEIGHT);
+  
+  //Draw the background in grey
+  display_set_fg_color(GREY_COLOR);
+
+  //Fill the background
+  display_fill_rounded_rect(WIN2_XPOS, WIN2_YPOS, WIN2_WIDTH, WIN2_HEIGHT, 3);
+  
+  //Display the message in white
+  display_set_fg_color(WHITE_COLOR);
+  display_set_font(&font_3);
+  
+  display_draw_rounded_rect(WIN2_XPOS, WIN2_YPOS, WIN2_WIDTH, WIN2_HEIGHT, 3);  
+  
+  //Fill the background white
+  display_set_fg_color(WHITE_COLOR);
+  display_fill_rounded_rect(x + 40, WIN2_YPOS + 15, 105, 16, 3);
+  
+  //Display the message in red
+  display_set_fg_color(RED_COLOR);
+  display_text(x + 50, WIN2_YPOS + 15, "Not allowed !");//+5
+  
+  //Display the message in white
+  display_set_fg_color(GREEN_COLOR);
+  display_set_font(&font_2);
+  display_text(x, WIN2_YPOS + 45, "Please unmount disk in PC first !");//+25
+  
+  //Display the text with green color
+  //display_set_fg_color(GREEN_COLOR);
+  //display_text(x + 42, WIN2_YPOS + 45, "Touch the screen"); 
+
+  //Scan the touch panel to see if there is user input
+  //while((havetouch == 0)) tp_i2c_read_status();
+  //while((havetouch == 1)) tp_i2c_read_status();
+
+  timer0_delay(4000);
+  
+  //Restore the screen when done
+  //display_set_source_buffer(displaybuffertmp);
+  display_set_source_buffer(displaybuffer3);
+  display_copy_rect_to_screen(WIN2_XPOS, WIN2_YPOS, WIN2_WIDTH, WIN2_HEIGHT);
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+/*
+void scope_adjust_timebase(void)
+{
+  //Check if touch within the trace display region
+  if((previousxtouch > 2) && (previousxtouch < 720) && (previousytouch > 50) && (previousytouch < 470))
+  {
+    //Check if touch on the left of the center line
+    if(previousxtouch < 358)
+    {
+      //Check if not already on the highest setting (50S/div)
+      if(scopesettings.timeperdiv > 0)
+      {
+        //Go up in time by taking one of the setting
+        scopesettings.timeperdiv--;
+      }
+    }
+    //Check if touch on the right of the center line
+    else if(previousxtouch > 362)
+    {
+      //Check if not already on the lowest setting (10nS/div)
+      if(scopesettings.timeperdiv < ((sizeof(time_div_texts) / sizeof(int8 *)) - 1))
+      {
+        //Go down in time by adding one to the setting
+        scopesettings.timeperdiv++;
+      }
+    }
+
+    //For time per div set with tapping on the screen the direct relation between the time per div and the sample rate is set
+    //but only when the scope is running. Otherwise the sample rate of the acquired buffer still is valid.
+    if(scopesettings.runstate)//ok
+    {
+      //Set the sample rate that belongs to the selected time per div setting
+      scopesettings.samplerate = time_per_div_sample_rate[scopesettings.timeperdiv];
+    }
+
+    //Set the new setting in the FPGA
+    fpga_set_sample_rate(scopesettings.samplerate);
+
+    //Show he new setting on the display
+    scope_acqusition_settings(0);
+  }
+}
+*/
+//----------------------------------------------------------------------------------------------------------------------------------
+
+//fw 0.2.73 (slider-overview.md): the min / max envelope of one channel's whole record in the slider track, one column per
+//track pixel, on the plot's own vertical scale (scope_code_to_y squeezed into the track's rows), dimmed outside the window
+//wx, ww. The column's codes first, then a row table for the codes that occur (the conversion divides; the sample loop
+//does not).
+static void scope_slider_envelope(PCHANNELSETTINGS s, uint32 full, uint32 dim, int32 wx, int32 ww)
+{
+  static uint8 lo[SOV_W], hi[SOV_W];
+  static int8  row[256];
+  uint32 n = fpgasettings.totalsamples, a, b, gmin = 255, gmax = 0;
+  const uint8 *buf = s->tracebuffer;
+  sov_cols it;
+  int32 c;
+
+  if(n > MAX_SAMPLE_BUFFER_SIZE)
+    n = MAX_SAMPLE_BUFFER_SIZE;
+  if(n < 2)
+    return;
+
+  sov_cols_start(&it, n);
+
+  for(c = 0; c < SOV_W; c++)
+  {
+    const uint8 *q, *e;
+    uint32 l, h;
+
+    sov_cols_next(&it, &a, &b);
+    q = buf + a;
+    e = buf + b;
+    l = h = *q;
+
+    //Four loads before their compares: the ARM926's byte-load latency stays hidden (about 6 cycles a sample)
+    while(q + 4 <= e)
+    {
+      uint32 v0 = q[1], v1 = q[2], v2 = q[3], v3 = q[4];
+
+      q += 4;
+      if(v0 < l) l = v0;
+      if(v0 > h) h = v0;
+      if(v1 < l) l = v1;
+      if(v1 > h) h = v1;
+      if(v2 < l) l = v2;
+      if(v2 > h) h = v2;
+      if(v3 < l) l = v3;
+      if(v3 > h) h = v3;
+    }
+
+    while(q < e)
+    {
+      uint32 v = *++q;
+
+      if(v < l) l = v;
+      if(v > h) h = v;
+    }
+
+    lo[c] = (uint8)l;
+    hi[c] = (uint8)h;
+    if(l < gmin) gmin = l;
+    if(h > gmax) gmax = h;
+  }
+
+  //Screen y 49..448 (the plot's 400 rows) into the track's rows
+  for(a = gmin; a <= gmax; a++)
+    row[a] = (int8)sov_row(scope_code_to_y(s, (int32)a), 49, 449);
+
+  for(c = 0; c < SOV_W; c++)
+    sov_draw_run(SOV_X + c, row[hi[c]], row[lo[c]], full, dim, wx, ww);
+}
+
+//The record-position slider row (fw 0.2.73, slider_ov.h): the track, the overview of each enabled channel (CH2 first, CH1
+//over it) and the window box. No overview in roll mode, in 1.00o5's branch for the slow sample rates (its fixed
+//181 px window does not map the record) or in X-Y (no time axis). It replaces 1.00o5's row of yellow "~" in the track.
+void scope_draw_slider_row(void)
+{
+  int32 sx, sw;
+
+  sov_draw_row();
+
+  //fw 0.2.64: the window shows the part of the record on screen, to scale (tb_view.c); 1.00o5 drew a fixed 181 px window
+  //at first sample / 30
+  if(!scopesettings.long_mode && (scopesettings.samplerate < 18) && (scopesettings.timeperdiv < 35))
+  {
+    tbv_slider(disp_first_sample, sample_rate[scopesettings.samplerate], frequency_per_div[scopesettings.timeperdiv],
+               fpgasettings.totalsamples, &sx, &sw);
+
+    if(!scopesettings.xymodedisplay)
+    {
+      if(scopesettings.channel2.enable)
+        scope_slider_envelope(&scopesettings.channel2, CHANNEL2_COLOR, SOV_CH2_DIM, sx, sw);
+      if(scopesettings.channel1.enable)
+        scope_slider_envelope(&scopesettings.channel1, CHANNEL1_COLOR, SOV_CH1_DIM, sx, sw);
+    }
+  }
+  else
+  {
+    if (disp_first_sample>scopesettings.samplecount)   disp_first_sample=scopesettings.samplecount;
+
+    sx = ((disp_first_sample*100)/3000)+4;
+    sw = 181;
+  }
+
+  sov_draw_window(sx, sw);
+}
+
+void scope_draw_grid(void)
+{
+  scope_draw_slider_row();
+  scope_draw_grid_lines();
+}
+
+void scope_draw_grid_lines(void)
+{
+  uint32 color;
+  register uint32 i;
+
+  //Only draw the grid when something will show (not in the original code), and not while Grid is off (fw 0.2.56: the CTRL
+  //page's Grid; the record-position slider above stays)
+  if((scopesettings.gridbrightness > 3) && scopesettings.gridenable)
+  {
+    //Calculate a grey shade based on the grid brightness setting
+    color = (scopesettings.gridbrightness * 255) / 100;
+    color = (color << 16) | (color << 8) | color;
+    
+    
+    //Draw the center lines orange if single mode
+    if(scopesettings.triggermode == 1) display_set_fg_color(ORANGE_COLOR);  else display_set_fg_color(color);  
+    display_draw_horz_line(249,  2, 726);
+
+    //Set the color for drawing
+    display_set_fg_color(color);
+
+    //Draw the edge
+    display_draw_rect(2, 48, 726, 403);//46 404   44-406
+
+    //Draw the center lines
+    //display_draw_horz_line(249,  2, 726); 
+    display_draw_vert_line(364, 49, 449);//44-448
+
+    //Draw the ticks on the x line
+    for(i=4;i<726;i+=5)
+    {
+      display_draw_vert_line(i, 247, 251);
+    }
+
+    //Draw the ticks on the y line-ok
+    for(i=54;i<448;i+=5)//49 448 5
+    {
+      display_draw_horz_line(i, 362, 366);
+    }
+
+    //Draw the horizontal dots-ok
+    for(i=99;i<448;i+=50)
+    {
+      display_draw_horz_dots(i, 4, 726, 5);
+    }
+
+    //Draw the vertical dots-ok
+    for(i=14;i<726;i+=50)
+    {
+      display_draw_vert_dots(i, 54, 448, 5);//49
+    }
+  }
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+/*
+void scope_draw_pointers(void)
+{
+  int32 position;
+
+  //Draw channel 1 pointer when it is enabled
+  if(scopesettings.channel1.enable)
+  {
+    //Set the colors for drawing
+    display_set_fg_color(CHANNEL1_COLOR);
+    display_set_bg_color(BLACK_COLOR);
+
+    //Select the font for this pointer id
+    display_set_font(&font_0);
+
+    //Check if in normal or x-y display mode
+    if(scopesettings.xymodedisplay == 0)
+    {
+      //y position for the channel 1 trace center pointer.
+      position = 441 - scopesettings.channel1.traceposition;
+
+      //Limit on the top of the displayable region
+      if(position < 44)
+      {
+        position = 44;
+      }
+      //Limit on the bottom of the displayable region
+      else if(position > 441)
+      {
+        position = 441;
+      }
+
+      //Draw the pointer
+      display_left_pointer(2, position, '1');
+    }
+    else
+    {
+      //y position for the channel 1 trace center pointer.
+      position = 157 + scopesettings.channel1.traceposition;
+
+      //Limit on the left of the active range
+      if(position < 166)
+      {
+        position = 166;
+      }
+      //Limit on the right of the active range
+      else if(position > 548)
+      {
+        position = 548;
+      }
+
+      //Draw the pointer
+      display_top_pointer(position, 47, '1');
+    }
+  }
+
+  //Draw channel 2 pointer when it is enabled
+  if(scopesettings.channel2.enable)
+  {
+    //y position for the channel 2 trace center pointer
+    position = 441 - scopesettings.channel2.traceposition;
+
+    //Limit on the top of the displayable region
+    if(position < 44)
+    {
+      position = 44;
+    }
+    //Limit on the bottom of the displayable region
+    else if(position > 441)
+    {
+      position = 441;
+    }
+
+    //Set the colors for drawing
+    display_set_fg_color(CHANNEL2_COLOR);
+    display_set_bg_color(BLACK_COLOR);
+
+    //Select the font for this pointer id
+    display_set_font(&font_0);
+
+    //Draw the pointer
+    display_left_pointer(2, position, '2');
+  }
+
+  //Need to think about trigger position in 200mS - 20mS/div settings. Not sure if they work or need to be done in software
+  //The original scope does not show them for 50mS and 20mS/div
+
+  //Draw trigger position and level pointer when in normal display mode
+  if(scopesettings.xymodedisplay == 0)
+  {
+    //Set the colors for drawing
+    if(disp_have_trigger == 1) display_set_fg_color(RED_COLOR); 
+    else display_set_fg_color(TRIGGER_COLOR);
+    display_set_bg_color(BLACK_COLOR);
+
+    //Select the font for this pointer id
+    display_set_font(&font_3); 
+    
+    //x position for the trigger position pointer
+    //position = scopesettings.triggerhorizontalposition + 2;
+    position = scopesettings.triggerhorizontalposition;
+
+    //Limit on the left of the displayable region
+    if(position < 3)//3
+    { //Out of limit on the left of the displayable region
+      display_right_pointer(2, 45, 'H');
+    }
+    //Limit on the right of the displayable region
+    else if(position > 713)
+    {//Out of limit on the right of the displayable region
+      display_left_pointer(706, 45, 'H');
+    }
+    else 
+    //Draw the pointer
+    display_top_pointer(position, 45, 'H');//47
+    
+    //-----------------------------------------------------
+    //y position for the trigger level pointer
+    position = 441 - scopesettings.triggerverticalposition;
+
+    //Limit on the top of the displayable region
+    if(position < 44)
+    {
+      position = 44;
+    }
+    //Limit on the bottom of the displayable region
+    else if(position > 441)
+    {
+      position = 441;
+    }
+
+    //Need to reset the fore ground color
+    //Select the channel based on the current trigger color
+    if(scopesettings.triggerchannel == 0) display_set_fg_color(CHANNEL1_COLOR);
+            else display_set_fg_color(CHANNEL2_COLOR);   
+    
+
+    //Draw the pointer
+    display_right_pointer(707, position, 'T');
+  }
+}
+*/
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_draw_time_cursors(void)
+{
+  //Only draw the lines when enabled
+  if(scopesettings.timecursorsenable)
+  {
+    //Set the color for the dashed lines
+    display_set_fg_color(CURSORS_COLOR);
+
+    //Draw the lines
+    display_draw_vert_dashes(scopesettings.timecursor1position, 51, 446, 3, 3);//49 444 3 3 //48 448//46 447
+    display_draw_vert_dashes(scopesettings.timecursor2position, 51, 446, 3, 3);//48 448
+  }
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+void scope_draw_volt_cursors(void)
+{
+  //Only draw the lines when enabled
+  if(scopesettings.voltcursorsenable)
+  {
+    //Set the color for the dashed lines
+    display_set_fg_color(CURSORS_COLOR);
+
+    //Draw the lines
+    display_draw_horz_dashes(scopesettings.voltcursor1position, 6, 725, 3, 3);//6 726
+    display_draw_horz_dashes(scopesettings.voltcursor2position, 6, 725, 3, 3);//6 726
+  }
+}
+
+//----------------------------------------------------------------------------------------------------------------------------------
+
+/*
+ void u32_to_hexstr(uint32 value, char *buffer) {
+    const char hex_chars[] = "0123456789ABCDEF";
+    for (int i = 0; i < 8; i++) {
+        buffer[7 - i] = hex_chars[(value >> (i * 4)) & 0xF];
+    }
+    buffer[8] = '\0'; // null-terminate
+}
+ 
+ */
+//==============================================================================
+
+void make_freq_to_text(char *dst, uint32 f)
+{
+  char buf[16];
+  dst[0] = 0;         // clear buffer
+    
+  if (f < 1000) 
+  {
+    // Hz
+    my_uint_to_str(buf, f);
+    my_strcpy(dst, buf);
+    my_strcat(dst, "Hz");
+  } 
+    else if (f < 1000000) 
+    {
+      // kHz
+      uint32 k = f / 1000;
+      uint32 r = f % 1000; // zvyšok pre desatiny
+      my_uint_to_str(buf, k);
+      my_strcpy(dst, buf);
+        
+      int len = my_strlen(dst); // pozícia konca stringu
+      dst[len++] = '.';          // bodka
+      dst[len++] = '0' + (r / 100);       // prvá desatina
+      //dst[len++] = '0' + ((r/10)%10);    // druhá
+      //dst[len++] = '0' + (r % 10);       // tretia
+      dst[len] = 0;  
+
+      my_strcat(dst, "kHz");
+    } 
+      else 
+      {
+        // MHz s 6 desatinnými miestami
+        uint32_t k = f / 1000000;
+        uint32_t r = f % 1000000; // zvyšok pre desatiny
+
+        my_uint_to_str(buf, k);
+        my_strcpy(dst, buf);
+
+        int len = my_strlen(dst); // pozícia konca stringu
+        dst[len++] = '.';          // bodka
+        dst[len++] = '0' + (r / 100000);        // prvá desatina
+        dst[len++] = '0' + ((r / 10000) % 10);  // druhá
+        //dst[len++] = '0' + ((r / 1000) % 10);   // tretia
+        //dst[len++] = '0' + ((r / 100) % 10);    // štvrtá
+        //dst[len++] = '0' + ((r / 10) % 10);     // piata
+        //dst[len++] = '0' + (r % 10);            // šiesta
+        dst[len] = 0;
+
+        my_strcat(dst, "MHz");
+      }
+  
+  // Center text alignment
+  align_text(dst, 8, 2);
+  //centering_text(dst, 5);
+}
+
+//==============================================================================
+
+void make_freq_to_long_text(char *dst, uint32 f)
+{
+  char buf[16];
+  dst[0] = 0;         // clear buffer
+    
+  if (f < 1000) 
+  {
+    // Hz
+    my_uint_to_str(buf, f);
+    my_strcpy(dst, buf);
+    my_strcat(dst, "Hz");
+  } 
+    else if (f < 1000000) 
+    {
+      // kHz
+      uint32 k = f / 1000;
+      uint32 r = f % 1000; // zvyšok pre desatiny
+      my_uint_to_str(buf, k);
+      my_strcpy(dst, buf);
+        
+      int len = my_strlen(dst); // pozícia konca stringu
+      dst[len++] = '.';          // bodka
+      dst[len++] = '0' + (r / 100);       // prvá desatina
+      dst[len++] = '0' + ((r/10)%10);    // druhá
+      dst[len++] = '0' + (r % 10);       // tretia
+      dst[len] = 0;  
+
+      my_strcat(dst, "kHz");
+    } 
+      else 
+      {
+        // MHz s 6 desatinnými miestami
+        uint32_t k = f / 1000000;
+        uint32_t r = f % 1000000; // zvyšok pre desatiny
+
+        my_uint_to_str(buf, k);
+        my_strcpy(dst, buf);
+
+        int len = my_strlen(dst); // pozícia konca stringu
+        dst[len++] = '.';          // bodka
+        dst[len++] = '0' + (r / 100000);        // prvá desatina
+        dst[len++] = '0' + ((r / 10000) % 10);  // druhá
+        dst[len++] = '0' + ((r / 1000) % 10);   // tretia
+        dst[len++] = '0' + ((r / 100) % 10);    // štvrtá
+        dst[len++] = '0' + ((r / 10) % 10);     // piata
+        dst[len++] = '0' + (r % 10);            // šiesta
+        dst[len] = 0;
+
+        my_strcat(dst, "MHz");
+      }
+  
+  // Center text alignment
+  //centering_text(dst, 12);
+  align_text(dst, 12, 2);
+}
+
+//==============================================================================
+
+void make_value_to_text(char *dst, uint32 d, char c)
+{
+  char buf[16];
+  char tmp[2];
+  tmp[0] = c;
+  tmp[1] = '\0';
+  dst[0] = 0;         // clear buffer
+
+  // %
+  my_uint_to_str(buf, d);
+  my_strcpy(dst, buf);
+  
+  my_strcat(dst, tmp);
+  //my_strcat(dst, "%");
+
+  // Right text alignment
+  //centering_text(dst, 4);
+  align_text(dst, 4, 2);
+
+}
+
+//==============================================================================
+
+void make_volt_to_long_text(char *dst, uint32 f)
+{
+  char buf[16];
+  dst[0] = 0;         // clear buffer
+    
+  if (f < 1000) 
+  {
+    // Hz
+    my_uint_to_str(buf, f);
+    my_strcpy(dst, buf);
+    my_strcat(dst, "mV");
+  } 
+    else if (f < 1000000) 
+    {
+      // kHz
+      uint32 k = f / 1000;
+      uint32 r = f % 1000; // zvyšok pre desatiny
+      my_uint_to_str(buf, k);
+      my_strcpy(dst, buf);
+        
+      int len = my_strlen(dst); // pozícia konca stringu
+      dst[len++] = '.';          // bodka
+      dst[len++] = '0' + (r / 100);       // prvá desatina
+      dst[len++] = '0' + ((r/10)%10);    // druhá
+      dst[len++] = '0' + (r % 10);       // tretia
+      dst[len] = 0;  
+
+      my_strcat(dst, "V");
+    } 
+      else 
+      {
+        // MHz s 6 desatinnými miestami
+        uint32_t k = f / 1000000;
+        uint32_t r = f % 1000000; // zvyšok pre desatiny
+
+        my_uint_to_str(buf, k);
+        my_strcpy(dst, buf);
+
+        int len = my_strlen(dst); // pozícia konca stringu
+        dst[len++] = '.';          // bodka
+        dst[len++] = '0' + (r / 100000);        // prvá desatina
+        dst[len++] = '0' + ((r / 10000) % 10);  // druhá
+        dst[len++] = '0' + ((r / 1000) % 10);   // tretia
+        dst[len++] = '0' + ((r / 100) % 10);    // štvrtá
+        dst[len++] = '0' + ((r / 10) % 10);     // piata
+        dst[len++] = '0' + (r % 10);            // šiesta
+        dst[len] = 0;
+
+        //my_strcat(dst, "MHz");
+      }
+   
+  //my_strcat(dst, tmp);
+  // Center text alignment
+  //centering_text(dst, 12);
+  align_text(dst, 12, 1);
+}
+
+//==============================================================================
+/*
+void centering_text(char *dst, uint8 width)
+{
+  int len = my_strlen(dst);
+  if (len >= width) return;
+
+  int shift = width - len;
+
+  // move BACK from the end so we don't overwrite anything
+    for (int i = len; i >= 0; i--) dst[i + shift] = dst[i];
+      
+  // add spaces to the beginning
+  for (int i = 0; i < shift; i++) dst[i] = ' ';     
+}
+*/
+void align_text(char *dst, uint8 width, uint8 mode)
+{
+  //ALIGN_LEFT = 0,  ALIGN_CENTER = 1, ALIGN_RIGHT = 2
+              
+    int len = my_strlen(dst); 
+    if (len >= width){dst[width] = 0;return;} // if the text is longer, we cut it off
+
+    int left_spaces = 0;
+    int right_spaces = 0;
+    int free_space = width - len;
+
+    switch (mode)
+    {
+        case 0:
+            left_spaces = 0;
+            right_spaces = free_space;
+            break;
+
+        case 1:
+            left_spaces = free_space / 2;
+            right_spaces = free_space - left_spaces;
+            break;    
+            
+        case 2:
+            left_spaces = free_space;
+            right_spaces = 0;
+            break;
+    }
+
+    // posun textu doprava o left_spaces
+    for (int i = len; i >= 0; i--) dst[i + left_spaces] = dst[i];
+        
+    // doplnenie medzier na začiatok
+    for (int i = 0; i < left_spaces; i++) dst[i] = ' ';
+        
+    // doplnenie medzier na koniec
+    for (int i = 0; i < right_spaces; i++) dst[left_spaces + len + i] = ' ';
+
+    dst[width] = 0;  // ukončenie
+}
+
+//==============================================================================
+
+void format_version_full(uint32 value, char *buffer) 
+{
+    int idx = 0;
+
+    for (int i = 3; i >= 0; i--) {
+        uint8_t byte = (value >> (i * 8)) & 0xFF;
+
+        if (i != 3)  buffer[idx++] = '.';
+            
+        // Converting a byte to a decimal number
+        if (byte >= 100) {
+            buffer[idx++] = '0' + byte / 100;
+            buffer[idx++] = '0' + (byte / 10) % 10;
+            buffer[idx++] = '0' + byte % 10;
+        } else if (byte >= 10) {
+            buffer[idx++] = '0' + byte / 10;
+            buffer[idx++] = '0' + byte % 10;
+        } else { buffer[idx++] = '0' + byte; }
+    }
+    buffer[idx] = '\0';
+}
+
+void extract_version_string(uint32 word1, uint32 word2, char *buffer) 
+{ 
+    buffer[0] = (char) (word1 & 0xFF);         // 'v'
+    buffer[1] = (char)((word1 >> 8) & 0xFF);  // '0'
+    buffer[2] = (char)((word1 >> 16) & 0xFF); // '.'
+    buffer[3] = (char)((word1 >> 24) & 0xFF); // '2'
+
+    buffer[4] = (char) (word2 & 0xFF);         // '6'
+    buffer[5] = (char)((word2 >> 8) & 0xFF);  // 's'
+    buffer[6] = (char)((word2 >> 16) & 0xFF); // '\0' (null terminator)
+    buffer[7] = '\0'; // just to be sure
+}
+
+//==============================================================================
+//----------------------------------------------------------------------------------------------------------------------------------

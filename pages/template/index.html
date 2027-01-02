@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AdHocScope: small oscilloscopes, big screen</title>
+<meta name="description" content="One web viewer for {{INSTRUMENTS}} small oscilloscopes and boards, running live on this page with a simulated signal. One protocol, {{DECODERS}} protocol decoders, a command line for AI models.">
+<meta property="og:title" content="AdHocScope: small oscilloscopes, big screen">
+<meta property="og:description" content="The viewer runs live on the page: {{INSTRUMENTS}} instruments, no hardware needed.">
+<meta property="og:type" content="website">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0e13'/%3E%3Cpath d='M3 18h5V9h6v14h6V13h4l2 5h3' fill='none' stroke='%23ffd21f' stroke-width='2.6' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+
+<nav>
+  <a class="brand" href="#top"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 18h5V9h6v14h6V13h4l2 5h3"/></svg>AdHocScope</a>
+  <div class="menu">
+    <a href="#live">Live viewer</a>
+    <a href="#instruments">Instruments</a>
+    <a href="#protocol">One protocol</a>
+    <a href="#ai">AI access</a>
+    <a href="#record">Recording</a>
+    <a href="#start">Your own board</a>
+  </div>
+  <a class="gh" href="{{SOURCE}}">GitHub</a>
+</nav>
+
+<header class="hero" id="top">
+  <canvas id="scope" aria-label="An oscilloscope screen: a sine wave on channel 1 and serial data on channel 2 that spells AdHoc"></canvas>
+  <div class="title">
+    <p class="eyebrow">{{INSTRUMENTS}} instruments · one viewer · one protocol</p>
+    <h1>Small scopes. <em>Big screen.</em></h1>
+    <p class="lead">A pocket oscilloscope, or a board for the price of a coffee, shows its signal on your computer or
+      your phone and obeys the page. The viewer below is running right now: try it, then read how it is made.</p>
+  </div>
+</header>
+
+<section class="live" id="live">
+  <div class="toolbar">
+    <b>Live viewer</b>
+    <span class="hint">Choose the instrument and the signal in its top line. All of it is simulated in your browser.</span>
+    <a class="key" id="full" href="live/?demo">⤢ Full screen</a>
+  </div>
+  <div class="frame">
+    <iframe id="viewer" title="The AdHocScope viewer in demo mode" data-instrument="{{FIRST}}"
+      allow="fullscreen; microphone; usb; serial; clipboard-write"></iframe>
+    <p class="loading">Loading the viewer…</p>
+    <noscript><p class="loading">The viewer is a web program: it needs JavaScript.</p></noscript>
+  </div>
+</section>
+
+<main>
+
+<section id="try">
+  <h2>Try this now</h2>
+  <p class="sub">Each button sets the viewer above to an instrument and a signal. The page does not reload: only the
+    viewer does.</p>
+  <ul class="try">
+{{TRY}}
+  </ul>
+</section>
+
+<ul class="stats">
+  <li><b>{{INSTRUMENTS}}</b><span>instruments and boards</span></li>
+  <li><b>1</b><span>viewer, one HTML file</span></li>
+  <li><b>1</b><span>file describes the protocol</span></li>
+  <li><b>{{DECODERS}}</b><span>protocol decoders in the viewer</span></li>
+  <li><b>{{LANGUAGES}}</b><span>languages, by voice too</span></li>
+</ul>
+
+<section id="viewer-about">
+  <h2>What you can do on that screen</h2>
+  <ul class="points">
+    <li><b>Read buses.</b> {{BUSES}}. The page can find the bus on the lines by itself.</li>
+    <li><b>Measure and watch.</b> Cursors, measurements, spectrum, a stream that keeps running, a long recorder and a
+      voltage watchdog.</li>
+    <li><b>Take a signal apart.</b> <i>Analysis</i> says what is on the line, measures edges, ripple and dips, jitter,
+      delays, phase, the eye of a serial line and the purity of a sine, and searches for events. The names and the numbers
+      are those of the commands of the AI tool.</li>
+    <li><b>Compare and sweep.</b> Keep a healthy signal as a reference and see what differs. Where the instrument has a
+      generator, the page draws the frequency response of your circuit.</li>
+    <li><b>Work with your hands on the probes.</b> Probe mode reads values aloud, and the page obeys spoken commands in
+      {{LANGUAGES}} languages.</li>
+    <li><b>Keep it.</b> Captures and streams go to <code>.adh</code> files that open on the screen of the instrument that
+      made them, on any computer.</li>
+    <li><b>Take it with you.</b> The viewer is one file. Save it, open it on a phone: it works without a server.</li>
+  </ul>
+  <p class="small">The keys you see belong to the instrument: inputs, ranges, time bases and generator come from the
+    constants of the <a href="{{SOURCE}}/blob/HEAD/common/protocol/AdHocScope.cs">protocol description</a>. A part that
+    the instrument does not have is not shown.</p>
+  <div class="gallery">
+{{SHOTS}}
+  </div>
+</section>
+
+<section id="instruments">
+  <h2>Meet the instruments</h2>
+  <p class="sub">From the most modest to the fastest sampling rate that the firmware here reaches. Every one of them is
+    in the viewer above.</p>
+  <ul class="cards">
+{{CARDS}}
+    <li class="card yours">
+      <div>
+        <h3>Yours?</h3>
+        <p>Describe your instrument in one C# file. AdHoc writes the protocol code of the firmware and of the viewer.</p>
+        <a href="{{SOURCE}}#extend-the-protocol">Extend the protocol →</a>
+      </div>
+    </li>
+  </ul>
+  <p class="small"><b class="ok">✓ real hardware</b>: the firmware ran on a real device with the viewer. The other
+    firmware was checked on a computer only. A new firmware can make a real instrument unusable: read the README of the
+    instrument and keep a way back to the factory firmware.</p>
+</section>
+
+<section id="protocol">
+  <h2>One C# file instead of five parsers</h2>
+  <p class="sub">Every oscilloscope project starts with a few text commands. Then comes a binary packet for the waveform,
+    CSV for captures, JSON for settings and a web API. Here the data is described once, and
+    <a href="https://github.com/AdHoc-Protocol/AdHoc-protocol">AdHoc</a> writes the code for every side.</p>
+  <div class="split">
+    <div>
+      <pre class="code"><code><i>// the whole pack that the DSO-510 needed for its logic line</i>
+<k>class</k> <t>Logic</t>
+{
+    Inputs?               inputs;
+    [<t>MinMax</t>(<n>0</n>, <n>228</n>)] <k>byte</k>? threshold; <i>// ADC code</i>
+}</code></pre>
+      <p class="small">The old packs and their bytes did not change, and old capture files still open. <code>?</code>
+        marks a field that may be left out; <code>[MinMax]</code> gives its range, and AdHoc makes it smaller.</p>
+    </div>
+    <ul class="points one">
+      <li><b>One viewer.</b> A session starts with one byte that names the link of the instrument. The viewer takes that
+        connection and knows who is there before the first pack.</li>
+      <li><b>One file format.</b> The bytes of a pack are the same on the cable and in a <code>.adh</code> file.</li>
+      <li><b>Constants stay in the viewer.</b> What an instrument can do is described once; a chip with 20 KB of RAM does
+        not carry those facts.</li>
+      <li><b>Any language.</b> AdHoc writes the code of each side: here C and Rust in the firmware, TypeScript in the
+        viewer, C# in the tool.</li>
+    </ul>
+  </div>
+  <p class="small">The ZT703S shows the difference in size: eight settings files of its base firmware took 11,007 bytes as
+    JSON, and the same data takes 2,597 bytes as AdHoc packs (<a href="{{SOURCE}}/tree/HEAD/ZT703S">ZT703S</a>).</p>
+</section>
+
+<section id="ai">
+  <h2>An AI model can work at the bench with you</h2>
+  <p class="sub">The command <a href="{{SOURCE}}/tree/HEAD/common/tool">adhocscope</a> is written in C#, one for all
+    instruments. A model that can run commands calls it, or writes its own code on the same SDK, and reads short answers;
+    the samples stay in files and no list of tools fills its memory
+    (<a href="https://www.anthropic.com/research/code-execution-with-mcp">why that matters</a>). A chat that only has a
+    browser and nowhere to run code reaches the same commands through the MCP server of the gateway. Every command is a
+    code of one or two letters or digits, and only the code is typed; <code>adhocscope h</code> lists them with their
+    names.</p>
+  <div class="split">
+    <div>
+      <h3>What the tool prints</h3>
+      <pre class="term"><code><b>$</b> adhocscope id d0 file=i2c.csv
+d0: I2C, this line is SCL and d1 is SDA: 2 messages,
+    addresses 0x3C 0x48, levels 0mV..3.30V
+  next: i2 scl=d0 sda=d1; ck i2 scl=d0 sda=d1
+
+<b>$</b> adhocscope i2 scl=d0 sda=d1 file=i2c.csv
+2 messages
+45us 3C W 00 AF
+400us 48! W
+
+<b>$</b> adhocscope ck i2 scl=d0 sda=d1 file=i2c.csv
+2 messages, SCL 100kHz ( standard mode )
+<em>PROBLEM: nobody answers at address 0x48 ( 1x; the address
+byte on the wire: 90 to write, 91 to read ): other
+addresses answer, so the bus is alive: this address is
+wrong, or that part is not powered or busy [t=400us]</em></code></pre>
+      <p class="small">Printed by the tool from a test capture of an I²C bus; long lines are broken here. With an
+        instrument connected, <code>file=</code> is left out.</p>
+    </div>
+    <ul class="points one">
+      <li><b>Ask first: what is this?</b> <code>id</code> tells a supply from noise, a sine, PWM, UART, I²C, an IR
+        remote or WS2812, and names the commands to run next.</li>
+      <li><b>Numbers, not guesses.</b> <code>st</code>, <code>ra</code>, <code>ji</code>, <code>tm</code>,
+        <code>ph</code>, <code>ey</code>, <code>qa</code>, <code>lv</code> each give a short report of
+        measured values.</li>
+      <li><b>Verdicts.</b> <code>ck</code>, <code>fd</code>, <code>od</code> and <code>vf</code> say what is
+        wrong, show the number and the moment, and judge the signal against a data sheet.</li>
+      <li><b>Buses.</b> UART, I²C, SPI, CAN, LIN, Modbus, SWD, MDIO, DShot, CRSF, WS2812 and more, with
+        <code>bi</code> and <code>cc</code> for a code nobody listed.</li>
+      <li><b>Show me.</b> The model marks a place on your screen. You press <b>Show to AI</b> and it gets the capture
+        with your words (<a href="{{SOURCE}}/blob/HEAD/common/csharp/GATEWAY.md">how</a>).</li>
+    </ul>
+  </div>
+  <p class="small">Manuals: <a href="{{SOURCE}}/blob/HEAD/common/csharp/ANALYSIS.md">analysis</a> ·
+    <a href="{{SOURCE}}/blob/HEAD/common/csharp/DIAGNOSIS.md">diagnosis of a board</a> ·
+    <a href="{{SOURCE}}/tree/HEAD/common/scenarios">six worked cases</a>.</p>
+</section>
+
+<section id="record">
+  <h2>Record for hours, look back at any second</h2>
+  <p class="sub">Some faults happen once an hour. One program sits between the instrument and everyone who looks at it:
+    the gateway, with a recorder.</p>
+
+  <svg class="flow" viewBox="0 0 960 250" role="img" aria-label="The instrument sends packs to the gateway, which records them to an .adh file; the viewer, the AI and Excel read them from it.">
+    <g class="box"><rect x="10" y="80" width="190" height="90" rx="12"/><path class="wave" d="M30 140h20v-30h24v30h24v-30h24v30h24v-30h24v30h10"/><text x="105" y="70">instrument</text></g>
+    <path class="link" d="M200 125H330"/><text class="on" x="265" y="115">packs, USB</text>
+    <g class="box g"><rect x="330" y="55" width="230" height="140" rx="12"/><text class="big" x="445" y="100">gateway</text><text x="445" y="128">records .adh</text><text class="soft" x="445" y="152">the same packs as on the wire</text><text class="soft" x="445" y="173">on your computer only</text></g>
+    <path class="link x" d="M560 95C620 95 620 45 690 45"/><path class="link" d="M560 125H690"/><path class="link x" d="M560 155C620 155 620 205 690 205"/>
+    <g class="box c"><rect x="690" y="10" width="260" height="70" rx="12"/><text class="big" x="820" y="42">viewer</text><text class="soft" x="820" y="66">you, on the screen</text></g>
+    <g class="box y"><rect x="690" y="90" width="260" height="70" rx="12"/><text class="big" x="820" y="122">AI</text><text class="soft" x="820" y="146">adhocscope commands</text></g>
+    <g class="box g"><rect x="690" y="170" width="260" height="70" rx="12"/><text class="big" x="820" y="202">Excel</text><text class="soft" x="820" y="226">over HTTP, no export step</text></g>
+  </svg>
+
+  <pre class="term wide-code"><code><b>$</b> adhocscope gw rc device=g431              <i># the instrument, and a recorder</i>
+<b>$</b> adhocscope ts night                      <i># goes on after the page is closed</i>
+<b>$</b> adhocscope tr rec=night ch1 expect=3.3+-5%      <i># every excursion of the supply</i></code></pre>
+  <ul class="points">
+    <li><b>Several at once.</b> The page, the AI and the recorder share one instrument; what one changes, all see.</li>
+    <li><b>One time line.</b> Trends, every message of a bus with its moment, a check over the whole recording.</li>
+    <li><b>Into Excel.</b> One click gives a finished workbook: the settings, the measurements, the signal drawn and
+      every sample.</li>
+    <li><b>Board by board.</b> With a specification, the model walks you point by point: where to put the probe, what it
+      shows, what is wrong.</li>
+  </ul>
+</section>
+
+<section id="start">
+  <h2>Start with a board of your own</h2>
+  <p class="sub">The STM32F103 Blue Pill, the STM32G431 and the STM32G474 are bare boards with our own firmware: plug
+    them into USB and Windows needs no driver. The viewer on this page is the same file that talks to them: press
+    disconnect, then <b>USB</b>, in Chrome or Edge.</p>
+  <ol class="steps">
+    <li><b>Get the source</b><pre class="term"><code>git clone {{SOURCE}}.git</code></pre></li>
+    <li><b>Get the protocol code</b><p>The repository has no generated code. AdHocAgent (.NET 10) sends the description
+      to the AdHoc generator with your personal key.</p><pre class="term"><code>cd AdHocScope/common/protocol
+AdHocAgent AdHocScope.cs</code></pre></li>
+    <li><b>Build, flash, look</b><p>The README of the board says how to flash it.</p><pre class="term"><code>make -C ../../STM32G431/firmware
+cd ../../viewer
+npm install esbuild
+node build.mjs     <i># dist/AdHocScope.html</i></code></pre></li>
+  </ol>
+  <div class="actions center">
+    <a class="primary" href="{{SOURCE}}#get-the-code-and-build">Get the code and build, step by step</a>
+    <a href="{{SOURCE}}/tree/HEAD/STM32F103">Blue Pill</a>
+    <a href="{{SOURCE}}/tree/HEAD/STM32G431">STM32G431</a>
+    <a href="{{SOURCE}}/tree/HEAD/STM32G474">STM32G474</a>
+  </div>
+</section>
+</main>
+
+<footer>
+  <p>Data and settings are carried by <a href="https://github.com/AdHoc-Protocol/AdHoc-protocol">AdHoc</a>, the charts are
+    drawn by <a href="https://github.com/AdHoc-Protocol/AdHoc-uPlot">AdHoc-uPlot</a>. The names of the instruments belong
+    to their makers. This project shows what AdHoc can do; it comes without warranty.</p>
+  <p><a href="licenses.html">Licenses and picture credits</a> · <a href="{{SOURCE}}">Source code</a></p>
+</footer>
+
+<dialog id="zoom"><img alt=""><p></p></dialog>
+<script src="hero.js"></script>
+<script src="site.js"></script>
+</body>
+</html>

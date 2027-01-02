@@ -1,0 +1,4981 @@
+//! The link to the FPGA: SPI1 and the chip select of its registers, PA4,
+//! and the scope that is made with it. See `docs/fpga.md`.
+//!
+//! What can be set is in `Settings`: which channels are on, V/div and
+//! coupling of each, the time base, the frequency of the test signal,
+//! and the trigger: its channel, slope, sweep and level. The generator
+//! puts out the test signal of the models without one, a square wave, at
+//! 1 kHz as they have it or faster; on a model that has a generator it
+//! puts out what `awg::Generator` is set to, and the scope stands still
+//! while the screen of the generator is on, as it does for the
+//! multimeter. Of the calibration the offset of the middle and the gain
+//! are used, see `docs/calibration.md`.
+//!
+//! The other chip select, PB4, is the configuration port, which can erase
+//! the FPGA. It is in `ufm::Port`, which reads the calibration with it
+//! and can do nothing else; this module lends it the SPI once, at start.
+//! See "Not erasing the FPGA" in `docs/fpga.md`.
+
+use alloc::vec::Vec;
+use core::cell::{Cell, RefCell};
+use core::ops::Range;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use crate::hw::gpio::Output;
+use crate::hw::spi::Spi;
+use crate::rt::futures::select;
+use crate::rt::sync::{AsyncMutex, Channel, LocalMutex, Mutex, Signal};
+use crate::rt::time::{Duration, Instant, Timer};
+
+use crate::awg::{self, Generator, Parameter, Wave};
+use crate::calibration::{Calibration, Serial};
+use crate::fft;
+use crate::measure;
+use crate::record::{Halves, RATES};
+use crate::storage::Interleave;
+use crate::timebase;
+use crate::ufm;
+use crate::ui::{EVENTS, Event};
+
+/// First bytes of the frames, see "Framing on PA4" in `docs/fpga.md`.
+const WRITE: u8 = 0xa8;
+const READ: u8 = 0xa0;
+const READ_SAMPLES: [u8; 2] = [0xa4, 0x01];
+const CLOCK: [u8; 2] = [0xc8, 0x07];
+const WAVE_TABLE: [u8; 2] = [0x50, 0x00];
+
+/// Registers written.
+const REG_CH1: u8 = 0x00;
+const REG_CH2: u8 = 0x01;
+const REG_TRIGGER: u8 = 0x02;
+const REG_LEVEL: u8 = 0x03;
+const REG_PRE: u8 = 0x06;
+const REG_POST: u8 = 0x08;
+const REG_CH1_OFFSET: u8 = 0x0a;
+const REG_CH2_OFFSET: u8 = 0x0c;
+const REG_MODE: u8 = 0x0e;
+const REG_DIVIDER: u8 = 0x0f;
+const REG_START: u8 = 0x17;
+const REG_GEN_FREQUENCY: u8 = 0x18;
+const REG_GEN_AMPLITUDE: u8 = 0x1c;
+const REG_GEN_OFFSET: u8 = 0x1e;
+
+/// Registers read.
+const REG_STATUS: u8 = 0x00;
+const REG_TRIGGER_ADDRESS: u8 = 0x01;
+const REG_END: u8 = 0x03;
+const REG_VERSION: u8 = 0x05;
+
+/// Bits of the status: the capture was triggered, and it is complete.
+const STATUS_TRIGGERED: u8 = 0x01;
+const STATUS_COMPLETE: u8 = 0x02;
+/// The device has a generator. See "Has it a generator" in
+/// `docs/fpga.md`.
+const STATUS_GENERATOR: u8 = 0x40;
+/// The stock firmware reads that bit this long after it turned the
+/// output of the generator off.
+const GENERATOR_SETTLE: Duration = Duration::from_millis(10);
+
+/// Bits of the trigger and control register, see "Register 02" in
+/// `docs/fpga.md`: the trigger is on channel 1, not 2; the edge, none of
+/// the two for the rising one; the output of the generator is on.
+const TRIGGER_CH1: u8 = 0x01;
+const TRIGGER_FALLING: u8 = 0x08;
+const TRIGGER_EITHER: u8 = 0x10;
+const GENERATOR_ON: u8 = 0x40;
+/// A bit the stock firmware sets from an item of its trigger menu and in
+/// its self-calibration. It makes the FPGA capture without a trigger,
+/// seen on a device; a guess that the item is `Force`.
+const TRIGGER_FORCE: u8 = 0x04;
+
+/// Bit 1 of the start register: roll. Bit 0 is the auto sweep.
+const START_ROLL: u8 = 0x02;
+
+/// Bit 0 of the acquisition mode register: both halves of the ADC sample
+/// the one channel that is on.
+const MODE_INTERLEAVED: u8 = 0x01;
+
+/// The edge that triggered is looked for this many samples either way of
+/// where the trigger should be.
+const EDGE_WINDOW: usize = 16;
+/// Bits 2 to 4 of the status are the state of the acquisition, and from
+/// this state on it was triggered. Seen on a device: 1 while the samples
+/// before the trigger are taken, 2 while the trigger is waited for, 3
+/// while those after it are taken, 4 when complete.
+const STATE_TRIGGERED: u8 = 3;
+/// How often what there is of a slow acquisition is shown.
+const SCAN_PERIOD: Duration = Duration::from_millis(250);
+/// A start that came after other writes is written again this long after
+/// it. And a status that still says complete this long after a start
+/// means that the start was not heard, if a capture takes longer than
+/// that.
+const START_HEARD: Duration = Duration::from_millis(20);
+
+/// Counts each way of the trigger level at the most, as the stock firmware has it.
+const TRIGGER_HYSTERESIS: u8 = 10;
+/// The hysteresis for a signal that takes `swing` ADC counts: a quarter of it, so that a small one still passes both
+/// thresholds. With the stock ±10 a signal of less than 20 counts, 0.8 division, was never triggered on.
+fn hysteresis(swing: u8) -> u8 {
+    (swing / 4).clamp(1, TRIGGER_HYSTERESIS)
+}
+/// A sweep whose record takes longer than this is shown as soon as the screen is full, before the rest of the record is
+/// there, see `Settings::live`.
+const LIVE_FROM: Duration = Duration::from_millis(100);
+/// The longest `Remote::Lease` keeps a capture: one that is not taken
+/// back, as when the host went away in the middle of a frame, ends by
+/// itself. `link` sends one channel after the other from `WAVEFORM`;
+/// should another capture be read between the two all the same, the
+/// `Waveform` of each channel has the number of its capture, which
+/// `link` compares.
+const LEASE: Duration = Duration::from_millis(500);
+/// The trigger level is this far from the middle of the screen at most,
+/// in counts of the screen, 25 to a division: four divisions, as in the
+/// stock firmware.
+pub const LEVEL_LIMIT: i8 = 100;
+/// What a key changes the level by: a fifth of a division.
+const LEVEL_STEP: i8 = 5;
+
+/// A trigger level in counts of the screen, within `LEVEL_LIMIT`.
+fn level(counts: i32) -> i8 {
+    counts.clamp(i32::from(-LEVEL_LIMIT), i32::from(LEVEL_LIMIT)) as i8
+}
+/// A sweep that gave no capture for this long, besides the time a
+/// capture takes, is waiting for its trigger.
+const PATIENCE: Duration = Duration::from_millis(300);
+
+/// The test signal is what the stock firmware makes of the generator on
+/// a model without one: a square wave of 1 kHz, 1.0 V, offset 1.0 V. See
+/// "The generator" in `docs/fpga.md`. Here its frequency and its duty
+/// cycle can be set, on the screen of the generator.
+///
+/// The frequencies in Hz that `Command::TestSignal` goes through: the
+/// stock one, two for looking at the time bases that are too fast for
+/// it, and one for those that are too slow. Not 10 MHz: the output is
+/// a quarter of its size there.
+const TEST_FREQUENCIES: [u32; 4] = [1, 1_000, 100_000, 1_000_000];
+
+/// V/div settings, 10 mV/div to 10 V/div.
+pub const SCALES: usize = 10;
+const SCALE_NAMES: [&str; SCALES] = [
+    "10 mV", "20 mV", "50 mV", "100 mV", "200 mV", "500 mV", "1 V", "2 V", "5 V", "10 V",
+];
+/// The same in mV.
+pub const SCALE_MV: [i32; SCALES] = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000];
+/// The attenuations of a probe that can be set, as in the stock
+/// firmware: what the voltages of a channel are multiplied by.
+pub const PROBES: [i32; 4] = [1, 10, 100, 1000];
+/// The first scale that is on the high relay coil: 500 mV/div.
+const SCALE_HIGH: usize = 5;
+
+/// Bits of the input stage registers, see "Registers 00 and 01" in
+/// `docs/fpga.md`. The two relay coils: that of the scales below
+/// 500 mV/div and that of the others.
+const STAGE_COIL_LOW: u8 = 0x01;
+const STAGE_OFF: u8 = 0x02;
+const STAGE_COIL_HIGH: u8 = 0x08;
+/// The bandwidth limit, by `docs/fpga.md`.
+const STAGE_LIMIT: u8 = 0x04;
+/// Coupling 1 of the stock firmware, which is DC, seen on a device; AC
+/// without it.
+const STAGE_DC: u8 = 0x10;
+/// Gain code by scale. The five of each coil are the same steps but for
+/// the third, as the stock firmware has them.
+const STAGE_GAIN: [u8; SCALES] = [0x80, 0xc0, 0x20, 0x00, 0x60, 0x80, 0xc0, 0x40, 0x00, 0x60];
+/// In place of the gain code with coupling GND, at every scale.
+const STAGE_GAIN_GND: u8 = 0xe0;
+
+/// How long a relay coil is driven, and the wait after. The stock times;
+/// 1 ms each was enough on one device, see `docs/quirks.md`.
+const RELAY_PULSE: Duration = Duration::from_millis(50);
+const RELAY_REST: Duration = Duration::from_millis(50);
+/// After the clock divider is changed.
+const CLOCK_SETTLE: Duration = Duration::from_millis(50);
+
+/// Bytes of the sample memory, a ring.
+const MEMORY: usize = 6144;
+/// Samples of a capture: before and after the trigger.
+const PRE: u16 = 1536;
+const POST: u16 = 1536;
+pub const DEPTH: usize = (PRE + POST) as usize;
+
+/// The sample memory as read from the FPGA. A capture of one channel
+/// fills only its first `DEPTH` bytes, and `spectrum_parts` lends the
+/// rest to the FFT.
+struct Memory([u8; MEMORY]);
+
+// The FFT works in the bytes that a capture of one channel leaves free.
+const _: () = assert!(MEMORY - DEPTH >= fft::BYTES);
+
+impl Memory {
+    const fn new() -> Self {
+        Self([0; MEMORY])
+    }
+
+    /// The samples of a capture of one channel, and the bytes after
+    /// them for the FFT to work in, which the capture does not need.
+    fn spectrum_parts(&mut self) -> (&[u8; DEPTH], &mut [u8; fft::BYTES]) {
+        // Neither fails: the sizes are checked above.
+        let (samples, free) = self.0.split_first_chunk_mut::<DEPTH>().unwrap();
+        let buf = free.first_chunk_mut::<{ fft::BYTES }>().unwrap();
+        (samples, buf)
+    }
+}
+
+impl core::ops::Deref for Memory {
+    type Target = [u8; MEMORY];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Memory {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+/// The fewest samples before the trigger, and after it: enough to look
+/// for the edge that triggered.
+const PRE_LEAST: usize = 40;
+/// Samples to a column of the screen at the slow time bases, where the
+/// samples before the trigger are counted by the columns.
+const SLOW_SAMPLES_PER_COLUMN: i32 = 4;
+
+/// Offset DAC values that put the trace of channel 1 at the middle on the
+/// one 2C72 whose calibration was read, by scale, see
+/// `docs/calibration.md`. Used if this device gives none.
+const OFFSET_MIDDLE: [u16; SCALES] = [
+    33407, 33983, 35711, 38655, 44543, 33399, 33967, 35135, 38655, 44543,
+];
+
+/// What the offset DAC value changes by when the trace goes four
+/// divisions up, on that 2C72, by scale: `bias_up` less `bias_zero`.
+/// Those of the first five scales are of its calibration; that the
+/// other five, which are the same gains behind the other relay, have
+/// the same is a guess. Used if this device gives none.
+const OFFSET_SPAN: [u16; SCALES] = [512, 1024, 2560, 5184, 10368, 512, 1024, 2560, 5184, 10368];
+
+/// The zero calibration: after each new offset DAC value, before the
+/// capture that tells what it did, as the stock firmware waits in its
+/// self-calibration.
+const OFFSET_SETTLE: Duration = Duration::from_millis(50);
+/// And after another V/div. Seen on a device: at 10 mV/div and at
+/// 500 mV/div the input takes 0.35 s to within 0.2 counts of where it
+/// stays, and is a count off after 0.1 s; at the others 0.1 s is enough.
+const SCALE_SETTLE: Duration = Duration::from_millis(400);
+/// Captures of each setting: the last one only tells what is left.
+const ZERO_PASSES: usize = 3;
+/// A mean this far from the middle, in tenths of a count, is not that
+/// of a grounded input: nothing is corrected by it.
+const ZERO_FAR: i32 = 150;
+/// The time base at which the zero calibration measures the two halves
+/// of the ADC, 200 ns/div: with each limit of the sample rate it has the
+/// rate of that limit.
+const INTERLEAVE_TIMEBASE: u8 = timebase::FAST_BELOW - 1;
+/// The captures at each rate and V/div that are measured.
+const INTERLEAVE_CAPTURES: i32 = 2;
+/// A capture whose samples are further apart than this, in counts, is
+/// not of an input at 0 V: the halves and the noise are within it.
+const INTERLEAVE_FLAT: u8 = 40;
+/// A half further from the middle than this, in tenths of a count, is
+/// not taken.
+const INTERLEAVE_FAR: i32 = 200;
+
+/// The auto set looks for the levels at this time base, 2 ms/div: a
+/// capture of 61 ms, which has a whole period of 17 Hz and more.
+const AUTO_LEVELS_AT: u8 = 17;
+/// And for the period at these, the fastest first, so that the first
+/// that has two edges in a capture samples the signal fast enough: 8 ns
+/// a sample or 4, then 100 ns, 1 us, 10 us, 100 us and 500 us, which is
+/// a capture of 1.5 s.
+const AUTO_SEARCH: [u8; 6] = [5, 10, 13, 16, 19, 21];
+/// Captures at the most until V/div stays as it is.
+const AUTO_PASSES: usize = 6;
+/// How many counts of the screen a signal may take, with one channel on
+/// and with both: six divisions and three.
+const AUTO_HEIGHT: [i32; 2] = [150, 75];
+/// Where the middle of the signal of each channel is put, in counts
+/// above the middle of the screen, with one channel on and with both:
+/// channel 1 two divisions up then and channel 2 two down.
+const AUTO_MIDDLE: [[i32; 2]; 2] = [[0, 0], [50, -50]];
+/// Counts that a signal is taken to be larger than it was measured.
+const AUTO_MARGIN: i32 = 3;
+/// A signal is one that takes this many counts at the V/div found.
+const AUTO_SIGNAL: i32 = 12;
+
+/// The sample of a trace at the middle of the screen, where 0 V is with
+/// a channel at position 0.
+pub const MIDDLE: i32 = 128;
+/// The position of a channel is this far from the middle at most, in
+/// counts of the screen: four divisions, as in the stock firmware.
+pub const VERTICAL_LIMIT: i8 = 100;
+/// What a key moves a channel by: a fifth of a division.
+const VERTICAL_STEP: i8 = 5;
+/// Where the samples are with coupling GND, from the middle, on the one
+/// 2C72 whose calibration was read. Used if this device gives none.
+const GND_LEVEL: i32 = -116;
+/// A gain of 1, and the bits behind the point of a gain.
+const GAIN_BITS: u32 = 10;
+const GAIN_ONE: i32 = 1 << GAIN_BITS;
+
+/// How often a read that was not answered is tried, in all.
+const ATTEMPTS: u32 = 3;
+/// How often samples are read until they are not all `0xff`. Seen on a
+/// device: with two, one capture of 4000 was all `0xff` with a signal
+/// that is nowhere near the top, a read that was not answered twice in
+/// a row. A trace that is off the top costs that many reads.
+const SAMPLE_ATTEMPTS: u32 = 4;
+
+/// Columns of the trace on the screen: 12 divisions of 25. How many
+/// samples there are to a column is by the time base.
+pub const COLUMNS: usize = 300;
+
+/// How far from the middle of the screen the trigger can be put, in
+/// columns: nine divisions either way. The screen is a part of the
+/// capture, which is 30 divisions long with the trigger in its middle,
+/// so nothing is written to the FPGA for it. The stock firmware shows
+/// the middle of the capture and changes `pre` and `bak` instead, as
+/// is done here at the slow time bases, see `Settings::pre`.
+pub const POSITION_LIMIT: i16 = 225;
+/// What a key moves the trigger by: a division.
+const POSITION_STEP: i16 = 25;
+
+/// A column of a trace with nothing in it: the least sample above the
+/// greatest.
+pub const NO_COLUMN: (u8, u8) = (255, 0);
+
+/// The points of the X-Y mode at the most: as many as both traces have
+/// columns, since they are kept in the same memory.
+pub const XY_POINTS: usize = 2 * COLUMNS;
+
+/// What the traces are drawn of: the least and the greatest sample of
+/// every column, for channel 1 and then for channel 2, or in the X-Y
+/// mode the figure. One memory for both, of which the RAM has little:
+/// the screen has either the one or the other.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Picture {
+    points: [(u8, u8); XY_POINTS],
+    /// Whether `points` are the columns of the traces, and not a
+    /// figure. All of a new one is zero, so that it is made where it
+    /// is kept and not on the stack first.
+    traces: bool,
+    /// Of a figure, how many of `points` it has.
+    len: u16,
+    /// With the spectrum, the channel whose columns have the level of
+    /// each column of the spectrum in place of a trace: the one that is
+    /// off. 2 if none has.
+    levels: u8,
+}
+
+impl Picture {
+    /// A figure without points.
+    pub const fn new() -> Self {
+        Self {
+            points: [(0, 0); XY_POINTS],
+            traces: false,
+            len: 0,
+            levels: 2,
+        }
+    }
+
+    /// Takes away what is in it: a figure without points for the X-Y
+    /// mode, traces without columns otherwise.
+    pub fn clear(&mut self, xy: bool) {
+        self.traces = !xy;
+        self.len = 0;
+        self.levels = 2;
+        if !xy {
+            self.points.fill(NO_COLUMN);
+        }
+    }
+
+    /// Whether it is the figure of the X-Y mode, and not the traces.
+    pub fn is_figure(&self) -> bool {
+        !self.traces
+    }
+
+    /// The channel whose columns are the levels of the spectrum and not
+    /// a trace to draw.
+    pub fn levels_in(&self) -> Option<usize> {
+        (self.levels < 2).then_some(usize::from(self.levels))
+    }
+
+    /// The level of a column of the spectrum, in hundredths of a dBV:
+    /// that of the highest bin in it. `None` without a spectrum, past the
+    /// last column, or with nothing in its bins.
+    pub fn level(&self, column: usize) -> Option<i32> {
+        let ch = self.levels_in()?;
+        let (low, high) = *self.trace(ch).get(column)?;
+        let level = i16::from_le_bytes([low, high]);
+        (level != fft::SILENT).then_some(i32::from(level))
+    }
+
+    /// The columns of a channel: `NO_COLUMN` all over if it was off.
+    /// Not to be asked of a figure.
+    pub fn trace(&self, ch: usize) -> &[(u8, u8)] {
+        &self.points[ch * COLUMNS..][..COLUMNS]
+    }
+
+    pub fn trace_mut(&mut self, ch: usize) -> &mut [(u8, u8)] {
+        &mut self.points[ch * COLUMNS..][..COLUMNS]
+    }
+
+    /// The columns of a channel, and those of the other one.
+    fn traces_mut(&mut self, ch: usize) -> [&mut [(u8, u8)]; 2] {
+        let (one, two) = self.points[..2 * COLUMNS].split_at_mut(COLUMNS);
+        if ch == 0 { [one, two] } else { [two, one] }
+    }
+
+    /// The samples of the two channels that are on the screen in time,
+    /// one after the other: channel 1, which goes along x, and channel
+    /// 2, as they are shown. The lines between them are the figure.
+    /// None of traces.
+    pub fn figure(&self) -> &[(u8, u8)] {
+        &self.points[..usize::from(self.len).min(XY_POINTS)]
+    }
+}
+
+/// The last capture sent to the screen: what `to_trace` made of it.
+struct Screen {
+    picture: Picture,
+    /// What is known of it besides the samples, and a number that is
+    /// another one for every capture put here. Here and not in the
+    /// `Event` that tells of it: it is 156 bytes, which every place of
+    /// the queue of events would have.
+    capture: Option<(u32, Capture)>,
+}
+
+/// Not a critical section: `to_trace` works on it for a long time, and
+/// the power key, USB and the key scan are not to wait for that. Every
+/// user (`fpga::task`, `ui`) is in the main executor and does not wait
+/// while it holds it, so two cannot meet; if one in another executor
+/// ever did, it would panic, and the panic turns the power off.
+static SCREEN: LocalMutex<RefCell<Screen>> = LocalMutex::new(RefCell::new(Screen {
+    picture: Picture::new(),
+    capture: None,
+}));
+
+/// The last capture sent to the screen, as it is to be drawn: lent to `f`, which takes of it
+/// what it draws and does not wait.
+pub fn with_picture<R>(f: impl FnOnce(&Picture) -> R) -> R {
+    SCREEN.lock(|s| f(&s.borrow().picture))
+}
+
+/// The level of a column of the spectrum that is on the screen, in
+/// hundredths of a dBV; see `Picture::level`.
+pub fn spectrum_level(column: usize) -> Option<i32> {
+    SCREEN.lock(|s| s.borrow().picture.level(column))
+}
+
+/// The next peak of the spectrum that is on the screen, for `F4` after
+/// the multi-function key: `fft::next_peak` of its columns.
+pub fn next_peak(after: Option<usize>) -> Option<(usize, usize)> {
+    SCREEN.lock(|s| {
+        let screen = s.borrow();
+        let (_, capture) = screen.capture.as_ref()?;
+        let first = capture.settings.axis().first_column();
+        fft::next_peak(|c| screen.picture.level(c), first, after)
+    })
+}
+
+/// The capture that the picture of `with_picture` is of, with its number: what `ui`
+/// measures. Its view is the one it is drawn in, which need not be the
+/// one it was taken in: `View::Fft` only if its spectrum is there.
+/// `None` before the first one.
+pub fn shown() -> Option<(u32, Capture)> {
+    SCREEN.lock(|s| s.borrow().capture)
+}
+
+/// The frequencies along the screen: those of the spectrum that is on
+/// it, which keeps the sample rate and the scale it was drawn with until
+/// the next one is drawn, and for good while stopped; those of
+/// `settings` if there is none.
+pub fn spectrum_axis(settings: &Settings) -> fft::Axis {
+    SCREEN.lock(|s| {
+        s.borrow()
+            .capture
+            .as_ref()
+            .map(|(_, c)| &c.settings)
+            .filter(|of| of.fft())
+            .unwrap_or(settings)
+            .axis()
+    })
+}
+
+/// The wait between two looks at the FPGA, in which the other tasks of
+/// the main executor run.
+const POLL: Duration = Duration::from_millis(5);
+
+/// At most this often is a capture sent to the screen. One that is
+/// complete sooner is not read at all, which is what takes the time: the
+/// acquisition is started anew if another fits in before the screen is
+/// due, and the capture is left in the FPGA until then if not. Seen on a
+/// device: with every capture read, 64 a second at 10 us/div, the screen
+/// got 19 of them, and the processor had nothing left.
+const SCREEN_PERIOD: Duration = Duration::from_millis(33);
+
+/// What is set for one channel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Coupling {
+    Dc,
+    Ac,
+    Gnd,
+}
+
+impl Coupling {
+    /// As text: "DC".
+    pub fn name(self) -> &'static str {
+        match self {
+            Coupling::Dc => "DC",
+            Coupling::Ac => "AC",
+            Coupling::Gnd => "GND",
+        }
+    }
+
+    /// The one a press of the key gives after this.
+    fn next(self) -> Self {
+        match self {
+            Coupling::Dc => Coupling::Ac,
+            Coupling::Ac => Coupling::Gnd,
+            Coupling::Gnd => Coupling::Dc,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Input {
+    pub on: bool,
+    pub coupling: Coupling,
+    /// V/div, 0 (10 mV/div) to 9 (10 V/div).
+    pub scale: u8,
+    /// Where 0 V is on the screen, in counts above the middle:
+    /// `-VERTICAL_LIMIT` to `VERTICAL_LIMIT`.
+    pub position: i8,
+    /// The attenuation of the probe, as an index of `PROBES`. It changes
+    /// what the voltages are shown as and nothing in the scope.
+    pub probe: u8,
+    /// The bandwidth limit of the input stage, 20 MHz by the manual.
+    pub limit: bool,
+}
+
+impl Input {
+    /// The attenuation of the probe: 1, 10, 100 or 1000.
+    pub fn probe(&self) -> i32 {
+        PROBES[usize::from(self.probe).min(PROBES.len() - 1)]
+    }
+
+    /// V/div in mV at the tip of the probe.
+    pub fn division_mv(&self) -> i32 {
+        SCALE_MV[usize::from(self.scale).min(SCALES - 1)] * self.probe()
+    }
+
+    /// V/div at the input as text, without the probe: "500 mV".
+    pub fn scale_name(&self) -> &'static str {
+        SCALE_NAMES[usize::from(self.scale).min(SCALES - 1)]
+    }
+
+    /// The byte of the input stage register, and the bit of the relay
+    /// coil that is to be pulsed with it.
+    fn stage(&self) -> (u8, u8) {
+        let scale = usize::from(self.scale).min(SCALES - 1);
+        let coil = if scale < SCALE_HIGH {
+            STAGE_COIL_LOW
+        } else {
+            STAGE_COIL_HIGH
+        };
+        let off = if self.on { 0 } else { STAGE_OFF };
+        let limit = if self.limit { STAGE_LIMIT } else { 0 };
+        // The stock firmware leaves the coupling bit as it was for GND;
+        // here it is that of DC then.
+        let coupling = match self.coupling {
+            Coupling::Dc => STAGE_DC | STAGE_GAIN[scale],
+            Coupling::Ac => STAGE_GAIN[scale],
+            Coupling::Gnd => STAGE_DC | STAGE_GAIN_GND,
+        };
+        (off | limit | coupling, coil)
+    }
+}
+
+/// The edge the trigger is on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Slope {
+    Rising,
+    Falling,
+    Either,
+}
+
+impl Slope {
+    pub fn name(self) -> &'static str {
+        match self {
+            Slope::Rising => "Rising",
+            Slope::Falling => "Falling",
+            Slope::Either => "Either",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Slope::Rising => Slope::Falling,
+            Slope::Falling => Slope::Either,
+            Slope::Either => Slope::Rising,
+        }
+    }
+}
+
+/// What the scope does when no trigger comes, and after a capture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sweep {
+    /// Captures without a trigger too.
+    Auto,
+    /// Waits for a trigger.
+    Normal,
+    /// Waits for a trigger, and stops after the capture.
+    Single,
+}
+
+impl Sweep {
+    pub fn name(self) -> &'static str {
+        match self {
+            Sweep::Auto => "Auto",
+            Sweep::Normal => "Normal",
+            Sweep::Single => "Single",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Sweep::Auto => Sweep::Normal,
+            Sweep::Normal => Sweep::Single,
+            Sweep::Single => Sweep::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Trigger {
+    /// The channel wanted, 0 or 1. If it is off the trigger is on the
+    /// other: `Settings::trigger_channel` tells.
+    pub source: u8,
+    pub slope: Slope,
+    pub sweep: Sweep,
+    /// The level on the screen, in its counts from the middle, 25 to a
+    /// division: `-LEVEL_LIMIT` to `LEVEL_LIMIT`. `Settings::set_position`
+    /// and `Settings::set_scale` move it so that it keeps its voltage.
+    pub level: i8,
+    /// `TRIGGER_FORCE` is set.
+    pub force: bool,
+}
+
+/// What the scope is doing, for the screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Stopped,
+    /// Running, and no capture came for a while.
+    Waiting,
+    /// The last capture was taken without a trigger, in an auto sweep.
+    Auto,
+    /// The last capture was triggered.
+    Triggered,
+    /// The roll mode: samples are shown as they come, without a trigger.
+    Roll,
+    /// The zero calibration runs.
+    Calibrating,
+    /// The auto set runs.
+    Searching,
+}
+
+impl State {
+    pub fn name(self) -> &'static str {
+        match self {
+            State::Stopped => "Stop",
+            State::Waiting => "Wait",
+            State::Auto => "Auto",
+            State::Triggered => "Trig'd",
+            State::Roll => "Roll",
+            State::Calibrating => "Cal",
+            State::Searching => "Search",
+        }
+    }
+}
+
+/// Where the samples of one channel are among the bytes of a capture:
+/// the first, and every which one after it.
+#[derive(Clone, Copy)]
+struct Layout {
+    first: usize,
+    step: usize,
+}
+
+/// The counters as of the last report, for the link.
+pub static COUNTERS: Mutex<Cell<Counters>> = Mutex::new(Cell::new(Counters {
+    transfers: 0,
+    unanswered: 0,
+    failed: 0,
+    captures: 0,
+    dropped: 0,
+    skipped: 0,
+    unheard: 0,
+}));
+
+/// The version the FPGA told at start, for the link.
+pub static VERSION: Mutex<Cell<Option<[u8; 8]>>> = Mutex::new(Cell::new(None));
+
+/// How fast each half of the ADC may be clocked, by the grades of the
+/// AD9288: the maximum conversion rate of a half is 100 MS/s for the
+/// AD9288BST-100, 80 MS/s for the -80 and 40 MS/s for the -40. See "At
+/// 125 MS/s a half of the ADC leaves codes out" in `docs/quirks.md`. A
+/// time base whose clock is faster gets the one of the limit: 500 MHz
+/// divided by `least_division` or more.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RateLimit {
+    /// No limit: 125 MS/s for each half below 500 ns/div, as the stock
+    /// firmware does, which is over every grade.
+    Off,
+    /// 100 MS/s for each half, the -100: 200 MS/s with one channel.
+    Grade100,
+    /// 71.4 MS/s for each half (500 MHz / 7), under the 80 MS/s of the
+    /// -80: 142.9 MS/s with one channel.
+    Grade80,
+    /// 38.5 MS/s for each half (500 MHz / 13), under the 40 MS/s of the
+    /// -40: 76.9 MS/s with one channel. 500 MHz divided by a whole
+    /// number has no 40 MS/s.
+    Grade40,
+}
+
+impl RateLimit {
+    /// In the order of the settings list, the fastest first. The index
+    /// is what `storage` saves: 0 and 1 are what a flag of on and off
+    /// was before the grades came.
+    pub const ALL: [Self; 4] = [Self::Off, Self::Grade100, Self::Grade80, Self::Grade40];
+
+    pub fn index(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_index(index: u8) -> Option<Self> {
+        Self::ALL.get(usize::from(index)).copied()
+    }
+
+    /// The least that the 500 MHz clock is divided by, both dividers
+    /// together, for a half of the ADC.
+    const fn least_division(self) -> u32 {
+        match self {
+            Self::Off => 1,
+            Self::Grade100 => 5,
+            Self::Grade80 => 7,
+            Self::Grade40 => 13,
+        }
+    }
+
+    /// The highest sample rate with one channel, as text.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "250 MS/s (over spec)",
+            Self::Grade100 => "200 MS/s",
+            Self::Grade80 => "142.9 MS/s",
+            Self::Grade40 => "76.9 MS/s",
+        }
+    }
+}
+
+/// What the area of the traces shows, and how the captures are taken
+/// for it: `F1` after `Time`, `TIM:MODE`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    /// The traces over the time.
+    Yt,
+    /// Bit 1 of the start register is set, which is the roll mode of the
+    /// stock firmware. Only from `timebase::SCAN_FROM` on.
+    Roll,
+    /// Channel 2 over channel 1 in place of both over the time. Only
+    /// with both channels on. Nothing of the acquisition is other for it.
+    Xy,
+    /// The spectrum of the one channel that is on, in place of its
+    /// trace: its FFT is done in the half of the memory of the samples
+    /// that the other channel leaves free. Nothing of the acquisition is
+    /// other for it.
+    Fft,
+}
+
+impl View {
+    /// The next one of `F1` after `Time`: the roll only where there is
+    /// one.
+    fn next(self, can_roll: bool) -> Self {
+        match self {
+            Self::Yt if can_roll => Self::Roll,
+            Self::Yt | Self::Roll => Self::Xy,
+            Self::Xy => Self::Fft,
+            Self::Fft => Self::Yt,
+        }
+    }
+
+    /// As the label of `F1` after `Time` says it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Yt => "Y-T",
+            Self::Roll => "Roll",
+            Self::Xy => "X-Y",
+            Self::Fft => "FFT",
+        }
+    }
+}
+
+/// What can be set of the scope.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    pub channels: [Input; 2],
+    /// Time base, as `timebase` counts them: 16 is 1 ms/div.
+    pub timebase: u8,
+    pub view: View,
+    pub trigger: Trigger,
+    /// Where the trigger is on the screen, in columns right of the
+    /// middle: `-POSITION_LIMIT` to `POSITION_LIMIT`.
+    pub position: i16,
+    /// How fast each half of the ADC may be clocked. `Grade100`, the
+    /// default, keeps it at 100 MS/s, not at 125 MS/s, which leaves codes
+    /// out: the time bases below 500 ns/div have the clock of that one
+    /// then, 200 MS/s with one channel and 100 MS/s with two. `Grade80`
+    /// keeps it at 71.4 MS/s, below 2 us/div, and `Grade40` at 38.5 MS/s,
+    /// from 2 us/div down.
+    pub rate_limit: RateLimit,
+    /// The spectrum on a logarithmic frequency scale, and not on a
+    /// linear one.
+    pub log_frequency: bool,
+    /// The window of the spectrum.
+    pub fft_window: fft::Window,
+    /// How many spectra are averaged, of `fft::AVERAGES`; 1 is none,
+    /// `fft::MAX_HOLD` max hold.
+    pub fft_average: u8,
+    /// One channel alone is sampled by both halves of the ADC in turn
+    /// below 1 us/div, at twice the rate. Off, by one half: the
+    /// halves differ in gain, which puts an image of the signal at half
+    /// the sample rate less its frequency into the spectrum, see "7. The
+    /// interleaved samples do not match" in `docs/quirks.md`.
+    pub interleave: bool,
+    /// The level of the top of the grid of the spectrum, in hundredths
+    /// of a dBV at the tip of the probe: `fft::REFERENCE_LOWEST` to
+    /// `fft::REFERENCE_HIGHEST`. Not that of the input: V/div does not
+    /// move the spectrum.
+    pub fft_reference: i16,
+    /// dB/div of the spectrum, of `fft::SCALES`.
+    pub fft_scale: u8,
+}
+
+impl Settings {
+    /// The settings at start: channel 1 alone, DC, 500 mV/div, 1 ms/div,
+    /// the test signal at 1 kHz, and the trigger on its rising edge half
+    /// way up, at 1 V, auto sweep, and the limit of the sample rate on.
+    pub const START: Self = Self {
+        channels: [
+            Input {
+                on: true,
+                coupling: Coupling::Dc,
+                scale: 5,
+                position: 0,
+                probe: 0,
+                limit: false,
+            },
+            Input {
+                on: false,
+                coupling: Coupling::Dc,
+                scale: 5,
+                position: 0,
+                probe: 0,
+                limit: false,
+            },
+        ],
+        timebase: timebase::START,
+        view: View::Yt,
+        trigger: Trigger {
+            source: 0,
+            slope: Slope::Rising,
+            sweep: Sweep::Auto,
+            level: 50,
+            force: false,
+        },
+        position: 0,
+        rate_limit: RateLimit::Grade100,
+        log_frequency: false,
+        fft_window: fft::Window::Hann,
+        fft_average: 1,
+        interleave: true,
+        // `fft::top_dbv` at 500 mV/div with a 1X probe.
+        fft_reference: 1000,
+        fft_scale: 10,
+    };
+
+    /// The channel mode of the calibration: 0 with one channel on, 1 with
+    /// both.
+    /// The roll mode: bit 1 of the start register.
+    pub fn roll(&self) -> bool {
+        self.view == View::Roll
+    }
+
+    /// The X-Y mode.
+    pub fn xy(&self) -> bool {
+        self.view == View::Xy
+    }
+
+    /// The spectrum.
+    pub fn fft(&self) -> bool {
+        self.view == View::Fft
+    }
+
+    /// The channel of the spectrum: the one that is on.
+    pub fn spectrum_channel(&self) -> usize {
+        usize::from(!self.channels[0].on)
+    }
+
+    /// The level of the top of the grid of the spectrum in hundredths of
+    /// a dBV, and the hundredths of a dB of a count of the screen.
+    pub fn fft_grid(&self) -> (i32, i32) {
+        (
+            i32::from(self.fft_reference),
+            fft::count_cdb(self.fft_scale),
+        )
+    }
+
+    /// Moves the spectrum a fifth of a division up or down, as `Up` and
+    /// `Down` move a trace, but by 1 dB at least, so that the top of the
+    /// grid stays at a whole dB; or with `None` puts the top of the grid
+    /// at `fft::top_dbv` of the channel, as `Enter` does.
+    fn move_spectrum(&mut self, up: Option<bool>) {
+        let (top, count) = self.fft_grid();
+        let step = (5 * count).max(100);
+        let top = match up {
+            // Up: the top of the grid is lower.
+            Some(up) => top + if up { -step } else { step },
+            None => fft::top_dbv(self.channels[self.spectrum_channel()].division_mv()),
+        };
+        self.fft_reference = top.clamp(
+            i32::from(fft::REFERENCE_LOWEST),
+            i32::from(fft::REFERENCE_HIGHEST),
+        ) as i16;
+    }
+
+    /// The frequencies along the screen with the spectrum, by the sample
+    /// rate.
+    pub fn axis(&self) -> fft::Axis {
+        fft::Axis::new(
+            1_000_000_000_000_000 / self.sample_period(),
+            self.log_frequency,
+        )
+    }
+
+    /// Leaves the X-Y mode if not both channels are on, the spectrum if
+    /// both are, and the roll if the time base has none.
+    fn keep_view(&mut self) {
+        let both = self.channels.iter().all(|c| c.on);
+        if (self.view == View::Xy && !both)
+            || (self.view == View::Fft && both)
+            || (self.view == View::Roll && self.timebase < timebase::SCAN_FROM)
+        {
+            self.view = View::Yt;
+        }
+    }
+
+    /// Shows the spectrum of channel `keep`, or of the other one if that
+    /// is off, and turns the other off.
+    fn show_spectrum(&mut self, keep: usize) {
+        let keep = if self.channels[keep.min(1)].on {
+            keep.min(1)
+        } else {
+            1 - keep.min(1)
+        };
+        self.channels[1 - keep].on = false;
+        self.view = View::Fft;
+    }
+
+    fn mode(&self) -> usize {
+        usize::from(self.channels.iter().all(|c| c.on))
+    }
+
+    /// Where the samples of a channel are in a capture taken with these
+    /// settings. `None` if the channel is off.
+    fn layout(&self, ch: usize) -> Option<Layout> {
+        if !self.channels[ch].on {
+            None
+        } else if self.mode() == 1 {
+            Some(Layout { first: ch, step: 2 })
+        } else {
+            Some(Layout { first: 0, step: 1 })
+        }
+    }
+
+    /// The channel the trigger is on: the one wanted if it is on, the
+    /// other if not.
+    pub fn trigger_channel(&self) -> usize {
+        let wanted = usize::from(self.trigger.source).min(1);
+        if self.channels[wanted].on {
+            wanted
+        } else {
+            1 - wanted
+        }
+    }
+
+    /// The trigger level in mV at the tip of the probe, by the V/div,
+    /// the position and the probe of the channel the trigger is on.
+    pub fn trigger_level_mv(&self) -> i32 {
+        let input = &self.channels[self.trigger_channel()];
+        (i32::from(self.trigger.level) - i32::from(input.position)) * input.division_mv() / 25
+    }
+
+    /// Moves channel `ch` to `position`. The trigger level of that
+    /// channel moves with it and keeps its voltage, as on other scopes,
+    /// unless it would go past `LEVEL_LIMIT`, where it stops.
+    pub fn set_position(&mut self, ch: usize, position: i8) {
+        let position = position.clamp(-VERTICAL_LIMIT, VERTICAL_LIMIT);
+        if ch == self.trigger_channel() {
+            let shift = i32::from(position) - i32::from(self.channels[ch].position);
+            self.trigger.level = level(i32::from(self.trigger.level) + shift);
+        }
+        self.channels[ch].position = position;
+    }
+
+    /// Sets V/div of channel `ch`, an index of `SCALE_MV`. The trigger
+    /// level of that channel keeps its voltage, to the nearest count,
+    /// unless it would go past `LEVEL_LIMIT`, where it stops.
+    pub fn set_scale(&mut self, ch: usize, scale: u8) {
+        let scale = scale.min(SCALES as u8 - 1);
+        let input = &self.channels[ch];
+        if ch == self.trigger_channel() && scale != input.scale {
+            let position = i32::from(input.position);
+            let above = i32::from(self.trigger.level) - position;
+            let (old, new) = (
+                SCALE_MV[usize::from(input.scale).min(SCALES - 1)],
+                SCALE_MV[usize::from(scale)],
+            );
+            let product = above * old;
+            // To the nearest, half way away from 0.
+            let above = (product + product.signum() * new / 2) / new;
+            self.trigger.level = level(position + above);
+        }
+        self.channels[ch].scale = scale;
+    }
+
+    /// The trigger and control register without the bit of the
+    /// generator, which `Fpga::control` adds: the channel and the edge
+    /// of the trigger.
+    fn trigger_register(&self) -> u8 {
+        let source = if self.trigger_channel() == 0 {
+            TRIGGER_CH1
+        } else {
+            0
+        };
+        let slope = match self.trigger.slope {
+            Slope::Rising => 0,
+            Slope::Falling => TRIGGER_FALLING,
+            Slope::Either => TRIGGER_EITHER,
+        };
+        let force = if self.trigger.force { TRIGGER_FORCE } else { 0 };
+        source | slope | force
+    }
+
+    /// How long a capture takes at the least: its samples at the sample
+    /// rate.
+    pub fn capture_time(&self) -> Duration {
+        Duration::from_micros(DEPTH as u64 * self.sample_period() / 1_000_000)
+    }
+
+    /// The one channel that is on is sampled by both halves of the ADC
+    /// in turn, at twice the rate, unless `interleave` is off.
+    pub fn interleaved(&self) -> bool {
+        self.interleave && self.mode() == 0 && self.timebase < timebase::INTERLEAVED_BELOW
+    }
+
+    /// The two dividers of the clock, what is written with `c8 07` and
+    /// to register `0f`: those of the time base, or, where they would
+    /// clock a half of the ADC faster than `rate_limit` lets it, the
+    /// divider of the limit and no second one. With `Grade100` that is
+    /// the clock of 500 ns/div.
+    pub fn clock(&self) -> (u8, u32) {
+        let clock = timebase::clock(self.timebase);
+        let divider = timebase::divider(self.timebase);
+        let least = self.rate_limit.least_division();
+        if (u32::from(clock) + 1) * (divider + 1) < least {
+            ((least - 1) as u8, 0)
+        } else {
+            (clock, divider)
+        }
+    }
+
+    /// The fastest clock, that of the time bases below 500 ns/div, for
+    /// which bit 1 of the acquisition mode register is set.
+    fn fast(&self) -> bool {
+        self.clock().0 < timebase::clock(timebase::FAST_BELOW)
+    }
+
+    /// Which of the sample rates of `RateLimit::ALL` the interleaved
+    /// sampling has, by the clock and not by the limit: without one it is
+    /// 200 MS/s at 500 ns/div.
+    pub fn interleaved_rate(&self) -> usize {
+        let (clock, divider) = self.clock();
+        let division = (u32::from(clock) + 1) * (divider + 1);
+        RateLimit::ALL
+            .iter()
+            .rposition(|limit| limit.least_division() <= division)
+            .unwrap_or(0)
+    }
+
+    /// Time from one sample of a channel to the next in ps.
+    pub fn sample_period(&self) -> u64 {
+        let (clock, divider) = self.clock();
+        timebase::period(clock, divider, self.interleaved())
+    }
+
+    /// The acquisition mode register, see "Register 0e" in
+    /// `docs/fpga.md`: the channels that are on, and what the fast time
+    /// bases need.
+    fn mode_register(&self) -> u8 {
+        let channels = u8::from(self.channels[0].on) << 2 | u8::from(self.channels[1].on) << 3;
+        let fast = u8::from(self.fast()) << 1;
+        // Bit 0, and bit 4 or 5 for the channel that is sampled so.
+        let interleaved = if self.interleaved() {
+            MODE_INTERLEAVED | channels << 2
+        } else {
+            0
+        };
+        channels | fast | interleaved
+    }
+
+    /// A sweep that is shown as soon as the screen is full: from 5 to 50 ms/div, below `timebase::SCAN_FROM`, where
+    /// the whole record takes 0.15 to 1.5 s. Not a single sweep, whose record is taken as it is, nor the spectrum,
+    /// which needs all of it, nor the roll.
+    fn live(&self) -> bool {
+        self.timebase < timebase::SCAN_FROM
+            && self.capture_time() > LIVE_FROM
+            && self.trigger.sweep != Sweep::Single
+            && !self.fft()
+            && !self.roll()
+    }
+
+    /// How many samples of a capture are before the trigger; the rest of
+    /// the `DEPTH` are after it. `PRE`, the half, where a capture is
+    /// soon complete. From `timebase::SCAN_FROM` on and in a `live`
+    /// sweep, where it is the wait before anything is shown, only what is
+    /// left of the trigger on the screen, by its position, and a little
+    /// more: 0.6 s at 100 ms/div
+    /// with the trigger in the middle, not 1.5 s. The stock firmware has
+    /// its `pre` follow the position at every time base, around the half.
+    /// Seen on a device with 632 and 332. At most 1532, nine divisions
+    /// right.
+    fn pre(&self) -> usize {
+        if self.timebase < timebase::SCAN_FROM && !self.live() {
+            return usize::from(PRE);
+        }
+        let columns = COLUMNS as i32 / 2 + i32::from(self.position);
+        (columns * SLOW_SAMPLES_PER_COLUMN + 2 * EDGE_WINDOW as i32).max(PRE_LEAST as i32) as usize
+    }
+
+    /// What is written for the samples before and after the trigger. The
+    /// stock firmware halves both below 1 us/div if a function that was
+    /// not read says so. With the interleaved sampling the FPGA counts
+    /// pairs of samples: with the halves the trigger is where it should
+    /// be, seen on a device.
+    fn pre_post(&self) -> (u16, u16) {
+        let pre = self.pre() as u16;
+        let post = DEPTH as u16 - pre;
+        if self.interleaved() {
+            (pre / 2, post / 2)
+        } else {
+            (pre, post)
+        }
+    }
+}
+
+pub enum Command {
+    /// The `Run/Stop` key.
+    RunStop,
+    /// The next V/div of a channel, 0 or 1: the coarser or the finer.
+    Scale { channel: usize, coarser: bool },
+    /// The next coupling of a channel: DC, AC, GND and round again.
+    Coupling { channel: usize },
+    /// The next attenuation of the probe of a channel, round again
+    /// after the last.
+    Probe { channel: usize },
+    /// The bandwidth limit on or off.
+    Limit { channel: usize },
+    /// The next limit of the sample rate, `Settings::rate_limit`, in the
+    /// order of `RateLimit::ALL`: the slower one (`Left`) or the faster
+    /// one (`Right`), and with `round` round again after the last
+    /// (`Enter`, the faster one). The row of the settings list.
+    RateLimit { slower: bool, round: bool },
+    /// `Settings::interleave` on or off.
+    Interleave,
+    /// A channel a step up or down on the screen.
+    Vertical { channel: usize, up: bool },
+    /// A channel to the middle of the screen.
+    VerticalMiddle { channel: usize },
+    /// Turns a channel on or off. Not off if the other is off.
+    Enable { channel: usize },
+    /// The next time base: the slower or the faster.
+    Timebase { slower: bool },
+    /// The next of `TEST_FREQUENCIES` for the test signal, the higher
+    /// (`Right`) or the lower (`Left`), and with `round` round again
+    /// after the last (`Enter`, the higher). Nothing on a model with a
+    /// generator.
+    TestSignal { higher: bool, round: bool },
+    /// The next mode: Y-T, the roll where there is one, X-Y and round
+    /// again.
+    Mode,
+    /// The other frequency scale of the spectrum: linear or logarithmic.
+    FrequencyScale,
+    /// The next window of the spectrum.
+    FftWindow,
+    /// The next number of spectra that are averaged.
+    FftAverage,
+    /// The next dB/div of the spectrum, of `fft::SCALES`.
+    FftScale,
+    /// The spectrum of the other channel: it is turned on and the one
+    /// of the spectrum off.
+    FftSource,
+    /// What `Vertical` and `VerticalMiddle` are with the spectrum: it
+    /// moves up or down, see `Settings::move_spectrum`, and not the
+    /// channel.
+    MoveSpectrum(Option<bool>),
+    /// A change of the trigger.
+    Trigger(TriggerChange),
+    /// From the remote control. `ANSWER` tells how it went.
+    Remote(Remote),
+    /// The trigger a division to the right or to the left on the screen.
+    Position { right: bool },
+    /// The trigger to the middle of the screen.
+    PositionMiddle,
+    /// The zero calibration, see `Fpga::calibrate_zero`.
+    ZeroCalibration,
+    /// The row `Reset settings` of the settings list: the scope and the
+    /// generator as `*RST` sets them, and `Event::Reset` to the screen
+    /// for what that keeps. The scope runs after it, unless the
+    /// multimeter or the generator is on the screen.
+    Reset,
+    /// The `Auto` key, see `Fpga::auto_set`.
+    AutoSet,
+    /// The multimeter is entered, which stops the scope, or left, after
+    /// which the scope runs again if it did before.
+    Suspend(bool),
+    /// The multimeter holds its reading, which the LED of the stop
+    /// shows, or goes on.
+    Hold(bool),
+    /// The keys of the generator.
+    Generator(GeneratorSet),
+}
+
+impl Command {
+    /// Whether it is a key of the scope, which is dropped when it was
+    /// pressed while the zero calibration or the auto set ran. The rest
+    /// is done as ever: the remote control waits for the answer, the
+    /// multimeter for the scope to stand still, and the screen of the
+    /// generator follows what the task tells.
+    fn scope_key(&self) -> bool {
+        !matches!(
+            self,
+            Command::Remote(_) | Command::Suspend(_) | Command::Hold(_) | Command::Generator(_)
+        )
+    }
+}
+
+/// What is asked of the generator, by the keys and by the remote
+/// control.
+#[derive(Clone, Copy)]
+pub enum GeneratorSet {
+    /// The screen of the generator, which stops the scope, or the scope
+    /// again. A model without a generator has the screen too, for its
+    /// test signal.
+    Mode(bool),
+    /// Takes the device for one with a generator, whatever the FPGA
+    /// says, until it is turned off; or not any more. For trying the
+    /// screen and the writes on a model without one.
+    Force(bool),
+    /// The settings of the start.
+    Reset,
+    /// The output on or off; the other of the two if `None`.
+    Output(Option<bool>),
+    /// A wave type; the next one if `None`.
+    Wave(Option<Wave>),
+    /// A parameter a step up or down, with the step of the frequency
+    /// that is chosen.
+    Step {
+        parameter: Parameter,
+        up: bool,
+        step: u32,
+    },
+    /// A parameter in its unit, see `awg::Parameter`. Refused if it
+    /// cannot be set with the others as they are.
+    Value(Parameter, i32),
+    /// Another period of the custom wave is taken, see `awg::set_custom`.
+    Custom,
+}
+
+/// What there is of a generator and what it is set to, for the screen
+/// and the remote control.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct GeneratorStatus {
+    /// The device has a generator, or is taken for one that has.
+    pub present: bool,
+    /// It is only taken for one.
+    pub forced: bool,
+    /// The screen of the generator is on.
+    pub on: bool,
+    /// What is put out. Without a generator it is the test signal, of
+    /// which the frequency and the duty cycle can be set.
+    pub settings: Generator,
+}
+
+static GENERATOR: Mutex<Cell<GeneratorStatus>> = Mutex::new(Cell::new(GeneratorStatus {
+    present: false,
+    forced: false,
+    on: false,
+    settings: Generator::test_signal(1000),
+}));
+
+/// As of the last `Event::Generator`.
+pub fn generator() -> GeneratorStatus {
+    GENERATOR.lock(|g| g.get())
+}
+
+pub enum TriggerChange {
+    /// The other channel, if it is on.
+    Source,
+    /// The next slope: rising, falling, either and round again.
+    Slope,
+    /// The next sweep: auto, normal, single and round again.
+    Sweep,
+    /// The level a step up or down.
+    Level { up: bool },
+    /// The level half way between the least and the greatest sample of
+    /// the last capture.
+    Middle,
+    /// `TRIGGER_FORCE` on or off.
+    Force,
+}
+
+pub static COMMANDS: Channel<Command, 4> = Channel::new();
+
+/// What the remote control asks for: settings as values, not as steps
+/// from what is set, and the samples of a capture. Channels are 0 or 1.
+#[derive(Clone, Copy)]
+pub enum Remote {
+    /// Runs or stops.
+    Run(bool),
+    /// Makes the sweep a single one and runs.
+    /// The settings of the start, and runs.
+    Reset,
+    /// Not off if the other channel is off.
+    Display {
+        channel: usize,
+        on: bool,
+    },
+    Coupling {
+        channel: usize,
+        coupling: Coupling,
+    },
+    /// V/div as an index of `SCALE_MV`.
+    Scale {
+        channel: usize,
+        scale: u8,
+    },
+    /// The attenuation of the probe of a channel, as an index of
+    /// `PROBES`.
+    Probe {
+        channel: usize,
+        probe: u8,
+    },
+    /// Where 0 V of a channel is, in counts of the screen above the
+    /// middle.
+    Vertical {
+        channel: usize,
+        position: i8,
+    },
+    /// As `timebase` counts them.
+    Timebase(u8),
+    /// The trigger on the screen, in columns right of the middle.
+    Position(i16),
+    /// Not on below `timebase::SCAN_FROM`. Ends the X-Y mode.
+    Roll(bool),
+    /// The X-Y mode, which turns both channels on and ends the roll.
+    Xy(bool),
+    /// The spectrum, which turns off the channel the keys do not act on
+    /// and ends the roll.
+    Fft(bool),
+    /// The frequency scale of the spectrum: logarithmic or linear.
+    LogFrequency(bool),
+    /// The window of the spectrum.
+    FftWindow(fft::Window),
+    /// How many spectra are averaged, of `fft::AVERAGES`.
+    FftAverage(u8),
+    /// The level of the top of the grid of the spectrum, in hundredths
+    /// of a dBV.
+    FftReference(i16),
+    /// dB/div of the spectrum, of `fft::SCALES`.
+    FftScale(u8),
+    Sweep(Sweep),
+    /// Not a channel that is off.
+    Source(usize),
+    Slope(Slope),
+    /// In counts of the screen from the middle.
+    Level(i8),
+    /// The zero calibration; refused if an input is not at 0 V.
+    ZeroCalibration,
+    /// Drops what the zero calibration found, in the flash too.
+    ZeroClear,
+    /// The auto set; refused if no channel that is on has a signal.
+    AutoSet,
+    /// `Settings::rate_limit`.
+    RateLimit(RateLimit),
+    /// `Settings::interleave`.
+    Interleave(bool),
+    /// Puts the samples of a channel of the capture that is held into
+    /// `WAVEFORM`: with the corrections, or `raw`, as the FPGA gave
+    /// them.
+    Waveform {
+        channel: usize,
+        raw: bool,
+    },
+    Limit {
+        channel: usize,
+        on: bool,
+    },
+    /// Has the FPGA take one capture without a trigger. Not while
+    /// stopped.
+    Force,
+    /// Keeps the capture that is held, so that both its channels can be
+    /// taken with `Waveform`, one after the other: no other is read
+    /// until this is taken back, or for `LEASE` at the most.
+    Lease(bool),
+    Generator(GeneratorSet),
+}
+
+/// Why a `Remote` was not done.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// Not with what is set otherwise.
+    Conflict,
+    /// The zero calibration did not find 0 V at an input.
+    Failed,
+    /// The auto set found no signal.
+    NoSignal,
+    /// There is no capture, or not of that channel.
+    NoData,
+    /// The device has no generator.
+    Missing,
+    /// A value of the generator that cannot be set.
+    Range,
+}
+
+/// The answer to the last `Remote`. One asks at a time.
+pub static ANSWER: Signal<Result<(), Refused>> = Signal::new();
+
+/// `status()` has a capture it did not have: for `link`, which sends it at once.
+pub static CAPTURED: Signal<()> = Signal::new();
+
+/// What the scope is set to and what it is doing, for the remote control.
+#[derive(Clone, Copy)]
+pub struct Status {
+    pub settings: Settings,
+    pub running: bool,
+    pub state: State,
+    /// `None` until the UFM was read, and if it has none.
+    pub serial: Option<Serial>,
+    /// What the zero calibration found of the interleaved sampling, see
+    /// `Fpga::interleave_trim`.
+    pub interleave: Interleave,
+    /// Counts the captures that were read: another number is another
+    /// capture. What there is of a slow acquisition or of the roll is
+    /// one each time it is read.
+    pub sequence: u32,
+    /// There is a capture to read with `Remote::Waveform`.
+    pub held: bool,
+}
+
+static STATUS: Mutex<Cell<Status>> = Mutex::new(Cell::new(Status {
+    settings: Settings::START,
+    running: false,
+    state: State::Stopped,
+    serial: None,
+    interleave: [None; 2],
+    sequence: 0,
+    held: false,
+}));
+
+/// As of the last pass of the task, and of the last `ANSWER`.
+pub fn status() -> Status {
+    STATUS.lock(|s| s.get())
+}
+
+/// The samples of one channel of a capture, with the correction, as they
+/// are shown: `MIDDLE` and the position of the channel is 0 V and a
+/// division is 25.
+pub struct Waveform {
+    /// `DEPTH` bytes on the heap: `link` moves them into the pack that sends them and back, and
+    /// they are sized anew here if they did not come back.
+    pub samples: Vec<u8>,
+    /// How many of `samples` there are.
+    pub points: usize,
+    /// What the capture was taken with.
+    pub settings: Settings,
+    /// The number of the capture, as `Status::sequence` counts them.
+    pub sequence: u32,
+    /// Which of the samples the trigger is, were the first one 0. Past
+    /// the last one in the roll, which has no trigger; negative if the
+    /// samples before the trigger are not there.
+    pub trigger: i32,
+}
+
+// The levels of a spectrum take the place of the samples.
+const _: () = assert!(DEPTH >= 2 * fft::BINS);
+
+impl Waveform {}
+
+/// Filled by `Remote::Waveform`, which is refused while it is locked.
+pub static WAVEFORM: AsyncMutex<Waveform> = AsyncMutex::new(Waveform {
+    samples: Vec::new(),
+    points: 0,
+    settings: Settings::START,
+    sequence: 0,
+    trigger: 0,
+});
+
+pub struct Pins {
+    /// Chip select of the registers, low active. Comes high from `main`.
+    pub cs: Output,
+    /// The configuration port, with its chip select PB4.
+    pub config: ufm::Port,
+    /// The two LEDs of the `Run/Stop` key: PE5 on while running, PE3 on
+    /// while stopped.
+    pub led_run: Output,
+    pub led_stop: Output,
+}
+
+/// What became of the reads so far. See "One transfer in two hundred is
+/// not answered" in `docs/quirks.md`.
+#[derive(Clone, Copy, Default)]
+pub struct Counters {
+    /// Transfers that read something, every attempt counted.
+    pub transfers: u32,
+    /// Transfers in which every byte read was `0xff`.
+    pub unanswered: u32,
+    /// Reads given up after `ATTEMPTS` transfers.
+    pub failed: u32,
+    /// Captures read and found good.
+    pub captures: u32,
+    /// Captures dropped: no end address in range, or zero in every second
+    /// byte and not in the others.
+    pub dropped: u32,
+    /// Captures that were not read, since the screen had one too short a
+    /// time before: see `SCREEN_PERIOD`.
+    pub skipped: u32,
+    /// Starts written again, since the status still said complete after
+    /// them: see `Fpga::start`.
+    pub unheard: u32,
+}
+
+/// The samples of one channel in a capture, as the FPGA gave them,
+/// without the correction.
+#[derive(Clone, Copy)]
+pub struct Stats {
+    pub min: u8,
+    pub max: u8,
+    pub mean: u8,
+}
+
+/// The same of a channel with the correction, as it is shown: in tenths
+/// of a count above 0 V. A count is a 25th of a division.
+#[derive(Clone, Copy)]
+pub struct Levels {
+    pub min: i32,
+    pub max: i32,
+    pub mean: i32,
+    /// The root of the mean of the squares of the samples from 0 V.
+    pub rms: i32,
+}
+
+/// What the edges of a channel through the middle of its signal tell,
+/// see `measure`: the period and the rise and fall times in hundredths
+/// of a sample, the duty cycle in tenths of a percent. `None` where the
+/// capture has too few edges.
+#[derive(Clone, Copy)]
+pub struct Timing {
+    pub period: Option<u32>,
+    pub duty: Option<u16>,
+    pub rise: Option<u32>,
+    pub fall: Option<u32>,
+}
+
+impl Levels {
+    /// A level in mV at the tip of the probe of `input`.
+    pub fn mv(level: i32, input: &Input) -> i32 {
+        (i64::from(level) * i64::from(input.division_mv()) / 250) as i32
+    }
+}
+
+/// The highest bin of a spectrum, between the bins.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Peak {
+    /// Its frequency, in mHz.
+    pub mhz: u64,
+    /// Its level, in hundredths of a dBV.
+    pub dbv: i32,
+}
+
+/// What is known of a capture besides its samples.
+#[derive(Clone, Copy)]
+pub struct Capture {
+    /// What was set when the acquisition was started.
+    pub settings: Settings,
+    /// Which of its samples there are, the first and the one after the
+    /// last: all of them, or only the first ones while a slow acquisition
+    /// still runs, or only the last ones in a roll that began not long
+    /// ago.
+    pub valid: (u16, u16),
+    /// Of each channel that was on.
+    pub channels: [Option<Stats>; 2],
+    pub levels: [Option<Levels>; 2],
+    pub timing: [Option<Timing>; 2],
+    /// Of the spectrum, which `to_trace` makes.
+    pub peak: Option<Peak>,
+    /// The first sample past the trigger level on an edge of the slope
+    /// set, the nearest to where the trigger should be and within 16
+    /// samples of it, counted from there. `None` if there is no such
+    /// edge.
+    pub edge: Option<i8>,
+    /// The sample nearest to where the signal crossed the trigger level,
+    /// on a straight line between that sample and the one before it;
+    /// counted as `edge` is. 0 if there is no edge.
+    pub crossing: i8,
+    /// The mean distance of the rising edges through the trigger level
+    /// in the whole capture, in tenths of a sample. `None` with fewer than
+    /// two edges. With the test signal on the input it tells whether the
+    /// sample rate is what the time base should give.
+    pub period: Option<u16>,
+    /// The first of those edges, counted from the start of the capture.
+    /// With one edge in the capture it is where the trigger was.
+    pub first_edge: Option<u16>,
+    /// With the interleaved sampling, for the samples below the middle
+    /// of the signal and for the others, as the FPGA gave them: their
+    /// mean, and the mean of the even ones less that of the odd ones in
+    /// tenths of a count. All are in the first if the signal is flat.
+    pub halves: Option<[Option<(u8, i16)>; 2]>,
+}
+
+impl Capture {
+    /// Takes the settings of `settings` that are only of how a capture is
+    /// shown, the probes, and of the spectrum the frequency scale, the
+    /// window, the averaging, the top of the grid and dB/div, so that a
+    /// capture held while stopped is shown with them, and one that was
+    /// started before they changed too. The acquisition is not started
+    /// anew for them.
+    fn show_as(&mut self, settings: &Settings) {
+        self.settings.log_frequency = settings.log_frequency;
+        self.settings.fft_window = settings.fft_window;
+        self.settings.fft_average = settings.fft_average;
+        self.settings.fft_reference = settings.fft_reference;
+        self.settings.fft_scale = settings.fft_scale;
+        for (of, now) in self.settings.channels.iter_mut().zip(&settings.channels) {
+            of.probe = now.probe;
+        }
+    }
+}
+
+struct Fpga {
+    spi: Spi,
+    cs: Output,
+    counters: Counters,
+    settings: Settings,
+    /// The settings the acquisition that runs was started with.
+    started: Settings,
+    /// When it was started.
+    began: Instant,
+    /// In the roll: the write address that was read last, in pairs of
+    /// bytes, and the samples taken since the start, `DEPTH` at most.
+    roll_at: usize,
+    rolled: usize,
+    /// A register was written since the last start.
+    wrote: bool,
+    /// Counts each way of the trigger level, see `adapt_trigger`.
+    hysteresis: u8,
+    /// The last start came after other writes and may not have been
+    /// heard.
+    unsure: bool,
+    /// `None` if the UFM could not be read.
+    calibration: Option<Calibration>,
+    /// What the zero calibration adds to the offset DAC value, by the
+    /// channel mode, the channel and the scale. Lost when the device is
+    /// turned off.
+    zero_trim: [[[i16; SCALES]; 2]; 2],
+    /// What the zero calibration found of the interleaved sampling, by
+    /// channel and sample rate (`Settings::interleaved_rate`): what is
+    /// added to the samples at the even addresses and to the ones at the
+    /// odd addresses. `None` if it was not measured: the one value of the
+    /// UFM is used then.
+    interleave_trim: Interleave,
+    /// What the generator is set to, on a model that has one.
+    generator: Generator,
+    /// The FPGA said at start that there is a generator.
+    has_generator: bool,
+    /// The device is taken for one with a generator.
+    forced: bool,
+}
+
+impl Fpga {
+    fn new(cs: Output) -> Self {
+        // As the stock firmware: mode 0, MSB first, PCLK2/4, see `hw::spi`.
+        Self {
+            spi: Spi::new(),
+            cs,
+            counters: Counters::default(),
+            settings: Settings::START,
+            started: Settings::START,
+            began: Instant::now(),
+            roll_at: 0,
+            rolled: 0,
+            wrote: false,
+            hysteresis: TRIGGER_HYSTERESIS,
+            unsure: false,
+            calibration: None,
+            zero_trim: [[[0; SCALES]; 2]; 2],
+            interleave_trim: [None; 2],
+            generator: Generator::START,
+            has_generator: false,
+            forced: false,
+        }
+    }
+
+    /// Reads the UFM through the configuration port, again if that
+    /// fails. Between two frames of the registers, so PA4 is high.
+    /// `record` is where it is read to: memory the caller does not need
+    /// yet, so that the task's memory has no room of its own for it.
+    async fn read_calibration(
+        &mut self,
+        config: &mut ufm::Port,
+        record: &mut [u8; ufm::SIZE],
+    ) -> Result<Calibration, ufm::Error> {
+        let mut result = Ok(());
+        for _ in 0..ATTEMPTS {
+            self.cs.set_high();
+            result = config.read(&mut self.spi, record).await;
+            if result.is_ok() {
+                break;
+            }
+        }
+        result.map(|()| Calibration::new(*record))
+    }
+
+    /// Of the calibration, for a channel as it is set: the offset DAC
+    /// value that puts its trace at the middle, and what that changes by
+    /// when the trace goes four divisions up, and down.
+    fn bias(&self, ch: usize) -> (i32, i32, i32) {
+        let scale = usize::from(self.settings.channels[ch].scale);
+        let mode = self.settings.mode();
+        let calibration = self.calibration.as_ref();
+        let zero = calibration
+            .and_then(|c| c.bias_zero(mode, ch, scale))
+            .map_or(i32::from(OFFSET_MIDDLE[scale]), i32::from);
+        let span = i32::from(OFFSET_SPAN[scale]);
+        let up = calibration
+            .and_then(|c| c.bias_up(mode, ch, scale))
+            .map_or(span, |up| i32::from(up) - zero);
+        let down = calibration
+            .and_then(|c| c.bias_dn(mode, ch, scale))
+            .map_or(span, |dn| zero - i32::from(dn));
+        (zero, up, down)
+    }
+
+    /// Offset DAC value that puts the trace of a channel at its
+    /// position: between that of the middle and that of four divisions
+    /// up or down, as the stock firmware has it, see "How it is applied"
+    /// in `docs/calibration.md`, and what the zero calibration of this
+    /// firmware found to be missing.
+    fn offset(&self, ch: usize) -> u16 {
+        let input = &self.settings.channels[ch];
+        let (zero, up, down) = self.bias(ch);
+        let trim = self.zero_trim[self.settings.mode()][ch][usize::from(input.scale)];
+        let position = i32::from(input.position);
+        let span = if position >= 0 { up } else { down };
+        (zero + i32::from(trim) + position * span / i32::from(VERTICAL_LIMIT)).clamp(0, 0xffff)
+            as u16
+    }
+
+    /// One acquisition with what is set, and its capture. `None` if none
+    /// came in a second more than its samples take.
+    async fn single(&mut self, samples: &mut Memory) -> Option<Capture> {
+        self.start();
+        Timer::after(START_HEARD).await;
+        // A capture takes longer than that: one that is complete now is
+        // the one of before, and the start was not heard.
+        if self.status()? & STATUS_COMPLETE != 0 {
+            self.start();
+        }
+        let patience = self.settings.capture_time() + Duration::from_secs(1);
+        let since = Instant::now();
+        while since.elapsed() < patience {
+            Timer::after(START_HEARD).await;
+            if self.status()? & STATUS_COMPLETE != 0 {
+                return self.capture(samples).await;
+            }
+        }
+        None
+    }
+
+    /// The auto set: finds V/div and the position of every channel that
+    /// is on, the time base and the trigger for the signals at the
+    /// inputs, and makes them the settings. It does not use the extremes
+    /// of register `0c` as the stock firmware does, the order of which is
+    /// a guess, but captures.
+    ///
+    /// V/div first, from the coarsest: the finest at which the signal
+    /// takes no more than `AUTO_HEIGHT` with its middle at `AUTO_MIDDLE`
+    /// and 0 V on the screen, measured again at what was found until it
+    /// stays. Then the time base, with the trigger half way up the
+    /// signal: the fastest of `AUTO_SEARCH` at which a capture has a
+    /// period tells it, and the time base is the fastest that shows
+    /// three periods. A channel without a signal is left as it was, and
+    /// so is the time base if no period was found.
+    ///
+    /// False, and the settings as they were, if no channel has a signal
+    /// or a capture did not come. The caller sets the scope up after it
+    /// in any case.
+    async fn auto_set(&mut self, samples: &mut Memory) -> bool {
+        let keep = self.settings;
+        let mode = keep.mode();
+        let mut settings = keep;
+        settings.timebase = AUTO_LEVELS_AT;
+        if settings.roll() {
+            settings.view = View::Yt;
+        }
+        settings.position = 0;
+        settings.trigger.sweep = Sweep::Auto;
+        // No trigger is needed for the levels, and none comes while the
+        // level is not at the signal.
+        settings.trigger.force = true;
+        for (ch, input) in settings.channels.iter_mut().enumerate() {
+            input.scale = SCALES as u8 - 1;
+            input.position = AUTO_MIDDLE[mode][ch] as i8;
+        }
+        println!("scope: auto set");
+
+        // The least and the greatest of each channel in mV at the input,
+        // and the finest V/div to try: one that was too fine once is not
+        // tried again, so that it ends.
+        let mut found: [Option<(i32, i32)>; 2] = [None; 2];
+        let mut least = [0usize; 2];
+        for _ in 0..AUTO_PASSES {
+            self.settings = settings;
+            self.set_up().await;
+            Timer::after(OFFSET_SETTLE).await;
+            let Some(capture) = self.single(samples).await else {
+                println!("scope: auto set: no capture");
+                self.settings = keep;
+                return false;
+            };
+            let mut settled = true;
+            for ch in 0..2 {
+                let (Some(levels), Some(stats)) = (capture.levels[ch], capture.channels[ch]) else {
+                    continue;
+                };
+                let input = &mut settings.channels[ch];
+                let now = usize::from(input.scale);
+                let mv = SCALE_MV[now];
+                // Levels are in tenths of a count, 25 counts a division.
+                let (lo, hi) = (levels.min * mv / 250, levels.max * mv / 250);
+                found[ch] = Some((lo, hi));
+                // Beyond the ADC: larger than what was measured.
+                if stats.min == 0 || stats.max == 255 {
+                    least[ch] = (now + 1).min(SCALES - 1);
+                }
+                let height = hi - lo + AUTO_MARGIN * mv / 25;
+                let middle = (lo + hi) / 2;
+                let place = |scale: usize| AUTO_MIDDLE[mode][ch] - middle * 25 / SCALE_MV[scale];
+                let scale = (least[ch]..SCALES)
+                    .find(|&scale| {
+                        height * 25 <= AUTO_HEIGHT[mode] * SCALE_MV[scale]
+                            && place(scale).abs() <= i32::from(VERTICAL_LIMIT)
+                    })
+                    .unwrap_or(SCALES - 1);
+                if scale > now {
+                    least[ch] = scale;
+                }
+                settled &= scale == now;
+                input.scale = scale as u8;
+                input.position =
+                    place(scale).clamp(i32::from(-VERTICAL_LIMIT), i32::from(VERTICAL_LIMIT)) as i8;
+                println!(
+                    "scope: auto set: CH{} at {}/div {} to {} mV, to {}/div, position {}",
+                    ch + 1,
+                    Input {
+                        scale: now as u8,
+                        ..*input
+                    }
+                    .scale_name(),
+                    lo,
+                    hi,
+                    input.scale_name(),
+                    input.position
+                );
+            }
+            if settled {
+                break;
+            }
+        }
+
+        // Which channels have a signal. The others stay as they were.
+        let mut signal = [false; 2];
+        for ch in 0..2 {
+            let input = &mut settings.channels[ch];
+            let counts = found[ch].map_or(0, |(lo, hi)| {
+                (hi - lo) * 25 / SCALE_MV[usize::from(input.scale)]
+            });
+            signal[ch] = input.on && counts >= AUTO_SIGNAL;
+            if !signal[ch] {
+                *input = keep.channels[ch];
+            }
+        }
+        let source = match (signal[keep.trigger_channel()], signal) {
+            (true, _) => keep.trigger_channel(),
+            (false, [true, _]) => 0,
+            (false, [_, true]) => 1,
+            _ => {
+                println!("scope: auto set: no signal");
+                self.settings = keep;
+                return false;
+            }
+        };
+        settings.trigger.source = source as u8;
+        // Half way up the signal, in counts of the screen.
+        if let Some((lo, hi)) = found[source] {
+            let input = &settings.channels[source];
+            let level =
+                i32::from(input.position) + (lo + hi) / 2 * 25 / SCALE_MV[usize::from(input.scale)];
+            settings.trigger.level =
+                level.clamp(i32::from(-LEVEL_LIMIT), i32::from(LEVEL_LIMIT)) as i8;
+        }
+
+        // The period in ps.
+        let mut period = None;
+        for (n, timebase) in AUTO_SEARCH.into_iter().enumerate() {
+            settings.timebase = timebase;
+            self.settings = settings;
+            if n == 0 {
+                self.set_up().await;
+                Timer::after(OFFSET_SETTLE).await;
+            } else {
+                self.set_timebase().await;
+            }
+            let Some(capture) = self.single(samples).await else {
+                break;
+            };
+            if let Some(samples) = capture.period {
+                period = Some(u64::from(samples) * settings.sample_period() / 10);
+                break;
+            }
+        }
+        let last = timebase::SCAN_FROM - 1;
+        settings.timebase = match period {
+            // Twelve divisions are three periods and more, up to 7.5.
+            Some(period) => (0..last)
+                .find(|&t| timebase::per_division(t) * 4000 >= period)
+                .unwrap_or(last),
+            None if keep.timebase <= last => keep.timebase,
+            None => timebase::START,
+        };
+        settings.trigger.force = false;
+        println!(
+            "scope: auto set: trigger on CH{} at {}, period {:?} ps, {}/div",
+            source + 1,
+            settings.trigger.level,
+            period,
+            timebase::name(settings.timebase)
+        );
+        self.settings = settings;
+        true
+    }
+
+    /// The zero calibration of the channels that are on: with their
+    /// inputs at 0 V, as with the probes shorted, it puts the mean of a
+    /// capture at the middle for every V/div, with the channel alone and
+    /// with both on, by adding to the offset DAC value of the
+    /// calibration. A channel that is off is turned on for the captures
+    /// with both, but nothing is found for it and its input may be
+    /// anything, so that one probe is enough. What it adds is kept in RAM
+    /// until the device is turned off; the calibration in the UFM is not
+    /// touched. False if a capture did not come or an input was not at
+    /// 0 V; what was found for the others is kept.
+    async fn calibrate_zero(&mut self, samples: &mut Memory) -> bool {
+        let keep = self.settings;
+        let chosen = keep.channels.map(|c| c.on);
+        let mut all = true;
+        println!(
+            "scope: zero calibration of CH1 {} CH2 {}",
+            chosen[0], chosen[1]
+        );
+        for on in [[true, false], [false, true], [true, true]] {
+            // Alone only those that are calibrated.
+            if on != [true, true] && on != chosen && chosen != [true, true] {
+                continue;
+            }
+            // The channel that is on alone, and what is found of the two
+            // halves of the ADC with it.
+            let alone = (0..2).find(|&ch| on[ch] && !on[1 - ch]);
+            let mut halves = Some(
+                [Halves {
+                    difference: 0,
+                    mean: [0; SCALES],
+                }; RATES],
+            );
+            for scale in 0..SCALES as u8 {
+                let mut settings = Settings::START;
+                // No trigger comes from a flat line.
+                settings.trigger.force = true;
+                for (input, on) in settings.channels.iter_mut().zip(on) {
+                    input.on = on;
+                    input.scale = scale;
+                }
+                self.settings = settings;
+                self.set_up().await;
+                let mode = settings.mode();
+                // What is left of each channel, in tenths of a count.
+                let mut left = [None; 2];
+                for pass in 0..ZERO_PASSES {
+                    Timer::after(if pass == 0 {
+                        SCALE_SETTLE
+                    } else {
+                        OFFSET_SETTLE
+                    })
+                    .await;
+                    let Some(capture) = self.single(samples).await else {
+                        all = false;
+                        break;
+                    };
+                    for ch in (0..2).filter(|&ch| chosen[ch]) {
+                        let Some(levels) = capture.levels[ch] else {
+                            continue;
+                        };
+                        left[ch] = Some(levels.mean);
+                        if levels.mean.abs() > ZERO_FAR {
+                            all = false;
+                        } else if pass + 1 < ZERO_PASSES {
+                            let (_, up, down) = self.bias(ch);
+                            let span = if levels.mean < 0 { up } else { down };
+                            // The span is that of 100 counts.
+                            let trim = &mut self.zero_trim[mode][ch][usize::from(scale)];
+                            *trim = (i32::from(*trim) - levels.mean * span / 1000)
+                                .clamp(-span / 2, span / 2)
+                                as i16;
+                        }
+                    }
+                    self.write_offsets();
+                }
+                println!(
+                    "scope: zero CH1 {} CH2 {}, {}/div: left {:?} tenths of a count, added {} {}",
+                    on[0],
+                    on[1],
+                    settings.channels[0].scale_name(),
+                    left,
+                    self.zero_trim[mode][0][usize::from(scale)],
+                    self.zero_trim[mode][1][usize::from(scale)]
+                );
+                if let (Some(ch), Some(found)) = (alone, &mut halves)
+                    && !self.measure_interleave(samples, ch, found).await
+                {
+                    halves = None;
+                }
+            }
+            if let Some(ch) = alone {
+                match halves {
+                    Some(mut found) => {
+                        for of_rate in &mut found {
+                            of_rate.difference /= SCALES as i16;
+                        }
+                        println!(
+                            "scope: interleave of CH{}: odd less even {:?} tenths of a count",
+                            ch + 1,
+                            found.map(|of_rate| of_rate.difference)
+                        );
+                        self.interleave_trim[ch] = Some(found);
+                    }
+                    None => all = false,
+                }
+            }
+        }
+        self.settings = keep;
+        all
+    }
+
+    /// Where the two halves of the ADC are with the interleaved
+    /// sampling of channel `ch`, at the V/div that is set, whose zero was
+    /// calibrated just before, so that the channel is at the middle
+    /// without the interleaved sampling: what brings the mean of the
+    /// samples at the even addresses to the middle, and that of the ones
+    /// at the odd addresses, in tenths of a count, of
+    /// `INTERLEAVE_CAPTURES` captures at each sample rate. Neither half
+    /// is at the middle, they are not the same at every rate, and the
+    /// mean of the two is another at every V/div, see "How it is applied"
+    /// in `docs/calibration.md`. The mean goes into `found`, and the
+    /// difference, which is nearly the same at every V/div, is added to
+    /// the sum of them there. False if a capture did not come, is not
+    /// flat, or a half is further from the middle than `INTERLEAVE_FAR`.
+    async fn measure_interleave(
+        &mut self,
+        samples: &mut Memory,
+        ch: usize,
+        found: &mut [Halves; RATES],
+    ) -> bool {
+        let scale = usize::from(self.settings.channels[ch].scale);
+        let mut adds = [[0; 2]; RATES];
+        for (rate, limit) in RateLimit::ALL.into_iter().enumerate() {
+            // The input stays as it is: only the clock is another.
+            self.settings.timebase = INTERLEAVE_TIMEBASE;
+            self.settings.rate_limit = limit;
+            self.set_timebase().await;
+            Timer::after(OFFSET_SETTLE).await;
+            let mut sum = [0; 2];
+            for _ in 0..INTERLEAVE_CAPTURES {
+                if self.single(samples).await.is_none() {
+                    return false;
+                }
+                // Alone, every byte is a sample of the channel, and the
+                // capture begins at an even address.
+                let of_channel = &samples[..DEPTH];
+                let (min, max) = of_channel
+                    .iter()
+                    .fold((u8::MAX, u8::MIN), |(min, max), &s| {
+                        (min.min(s), max.max(s))
+                    });
+                if max - min > INTERLEAVE_FLAT {
+                    println!(
+                        "scope: interleave of CH{}: {}..{}, not flat",
+                        ch + 1,
+                        min,
+                        max
+                    );
+                    return false;
+                }
+                let mut sums = [0i32; 2];
+                for (i, &s) in of_channel.iter().enumerate() {
+                    sums[i % 2] += i32::from(s);
+                }
+                let half = (DEPTH / 2) as i32;
+                for (sum, of_half) in sum.iter_mut().zip(sums) {
+                    *sum += 10 * MIDDLE - of_half * 10 / half;
+                }
+            }
+            let add = sum.map(|sum| sum / INTERLEAVE_CAPTURES);
+            adds[rate] = add;
+            let [even, odd] = add;
+            let mean = i8::try_from((even + odd) / 2).ok();
+            let (Some(mean), true) = (mean, add.iter().all(|a| a.abs() <= INTERLEAVE_FAR)) else {
+                println!("scope: interleave of CH{}: {:?}, too far", ch + 1, add);
+                return false;
+            };
+            found[rate].mean[scale] = mean;
+            found[rate].difference += (odd - even) as i16;
+        }
+        println!(
+            "scope: interleave of CH{}, {}/div: to the even and the odd samples {:?} tenths of a count",
+            ch + 1,
+            self.settings.channels[ch].scale_name(),
+            adds
+        );
+        true
+    }
+
+    /// The gain correction of a channel for a capture taken with
+    /// `settings`, in 1/1024, which is the step of the values the factory
+    /// writes. `GAIN_ONE` if the device has none.
+    fn gain(&self, settings: &Settings, ch: usize) -> i32 {
+        let scale = usize::from(settings.channels[ch].scale);
+        self.calibration
+            .as_ref()
+            .and_then(|c| c.gain(settings.mode(), ch, scale))
+            .map_or(GAIN_ONE, |g| (g * GAIN_ONE as f32 + 0.5) as i32)
+    }
+
+    /// What makes the samples of a channel what is shown, for a capture
+    /// taken with `settings`. With coupling GND the samples are far below
+    /// the middle, at the level the self-calibration measured (seen on a
+    /// device); a guess that the level is kept to put them at the middle.
+    /// They stay there when the offset moves the trace (seen on a
+    /// device), so the position is added to them.
+    fn correction(&self, settings: &Settings, ch: usize) -> Correction {
+        let interleave = self
+            .interleave(settings, ch)
+            .filter(|_| settings.interleaved());
+        let position = i32::from(settings.channels[ch].position);
+        let zero = MIDDLE + position;
+        if settings.channels[ch].coupling == Coupling::Gnd {
+            let level = self
+                .calibration
+                .as_ref()
+                .and_then(|c| c.gnd(ch))
+                .unwrap_or(GND_LEVEL);
+            Correction {
+                shift: position - level,
+                zero,
+                gain: GAIN_ONE,
+                interleave,
+            }
+        } else {
+            Correction {
+                shift: 0,
+                zero,
+                gain: self.gain(settings, ch),
+                interleave,
+            }
+        }
+    }
+
+    /// The correction of the interleaved samples of a channel at the
+    /// sample rate and V/div of `settings`: what is added to the samples
+    /// at the even addresses and to the ones at the odd addresses. What
+    /// the zero calibration found if it measured the channel. If not, what
+    /// the UFM has, which is for one half only, the other one than its
+    /// flag says (seen on a device: with 1 there and -6 the even samples
+    /// are 6 above the odd ones); the trace is a few counts off 0 V
+    /// then. `None` if the device has neither.
+    fn interleave(&self, settings: &Settings, ch: usize) -> Option<[i32; 2]> {
+        let Some(found) = self.interleave_trim[ch] else {
+            let (half, add) = self.calibration.as_ref()?.interleave(ch)?;
+            return Some(if half == 1 { [add, 0] } else { [0, add] });
+        };
+        let scale = usize::from(settings.channels[ch].scale);
+        Some(found[settings.interleaved_rate()].counts(scale))
+    }
+
+    /// What the zero calibration found, as it is saved.
+    fn zero(&self) -> crate::storage::Zero {
+        crate::storage::Zero {
+            trim: self.zero_trim,
+            interleave: self.interleave_trim,
+        }
+    }
+
+    fn write_offsets(&mut self) {
+        self.write(REG_CH1_OFFSET, &self.offset(0).to_le_bytes());
+        self.write(REG_CH2_OFFSET, &self.offset(1).to_le_bytes());
+    }
+
+    /// One frame that only writes. The FPGA gives no sign of having heard
+    /// it.
+    fn send(&mut self, frame: &[u8]) {
+        self.cs.set_low();
+        // Cannot fail in a way that matters: the only error is an overrun,
+        // and every byte is read before the next is sent.
+        self.spi.write(frame);
+        self.cs.set_high();
+    }
+
+    /// The same frame twice. Seen on a device: the FPGA does not hear
+    /// one write in 214, and not one of 284000 that were sent twice was
+    /// lost, see "A write may not be heard either" in `docs/quirks.md`.
+    /// Not for what does something each time it is heard, as a start.
+    fn send_twice(&mut self, frame: &[u8]) {
+        self.send(frame);
+        self.send(frame);
+    }
+
+    /// Writes a register of 1 to 4 bytes, low byte first. Not the start,
+    /// see `write_start`.
+    fn write(&mut self, reg: u8, value: &[u8]) {
+        let mut frame = [WRITE, reg, 0, 0, 0, 0];
+        frame[2..2 + value.len()].copy_from_slice(value);
+        self.send_twice(&frame[..2 + value.len()]);
+        self.wrote = true;
+    }
+
+    /// Writes register `17`, once: every write of it starts an
+    /// acquisition, and `start` sees by the status whether it was heard.
+    fn write_start(&mut self, value: u8) {
+        self.send(&[WRITE, REG_START, value]);
+    }
+
+    /// One frame that reads: the head, then `value` clocked in with `ff`
+    /// going out. False if every byte read was `0xff`, which is the FPGA
+    /// not answering.
+    fn receive(&mut self, head: &[u8], value: &mut [u8]) -> bool {
+        value.fill(0xff);
+        self.cs.set_low();
+        self.spi.write(head);
+        self.spi.transfer(value);
+        self.cs.set_high();
+        self.answered(value)
+    }
+
+    /// As `receive`, but the value comes by DMA while the other tasks run: for the samples, which
+    /// take 1.4 ms a channel.
+    async fn receive_long(&mut self, head: &[u8], value: &mut [u8]) -> bool {
+        self.cs.set_low();
+        self.spi.write(head);
+        let whole = self.spi.read_dma(value).await;
+        self.cs.set_high();
+        if !whole {
+            // Not all of it is what the FPGA sent: asked again, as if it did not answer.
+            value.fill(0xff);
+        }
+        self.answered(value)
+    }
+
+    /// Counts a read, and tells whether it was answered: not every byte `0xff`.
+    fn answered(&mut self, value: &[u8]) -> bool {
+        self.counters.transfers += 1;
+        let answered = value.iter().any(|&b| b != 0xff);
+        if !answered {
+            self.counters.unanswered += 1;
+        }
+        answered
+    }
+
+    /// Reads a register, again if it is not answered. False if it never
+    /// was; `value` is all `0xff` then.
+    fn read(&mut self, reg: u8, value: &mut [u8]) -> bool {
+        // The third byte is ignored by the FPGA; the stock firmware sends
+        // the first again.
+        let head = [READ, reg, READ];
+        for _ in 0..ATTEMPTS {
+            if self.receive(&head, value) {
+                return true;
+            }
+        }
+        self.counters.failed += 1;
+        false
+    }
+
+    fn status(&mut self) -> Option<u8> {
+        let mut value = [0];
+        self.read(REG_STATUS, &mut value).then_some(value[0])
+    }
+
+    fn version(&mut self) -> Option<[u8; 8]> {
+        let mut value = [0; 8];
+        self.read(REG_VERSION, &mut value).then_some(value)
+    }
+
+    /// Where the capture ends, in pairs of bytes, 0 to 3072. Read again
+    /// if it is anything else.
+    fn end(&mut self) -> Option<u16> {
+        for _ in 0..ATTEMPTS {
+            let mut value = [0; 2];
+            if self.read(REG_END, &mut value) {
+                let end = u16::from_le_bytes(value);
+                if usize::from(end) <= MEMORY / 2 {
+                    return Some(end);
+                }
+            }
+        }
+        None
+    }
+
+    /// Reads samples from a byte address of the ring. Samples that are
+    /// all `0xff` are read again, `SAMPLE_ATTEMPTS` times in all, and
+    /// then taken as they are: a trace that is off the top reads so too.
+    async fn samples(&mut self, address: u16, samples: &mut [u8]) {
+        let [low, high] = address.to_le_bytes();
+        // The last four bytes are ignored by the FPGA.
+        let head = [
+            READ_SAMPLES[0],
+            READ_SAMPLES[1],
+            low,
+            high,
+            READ_SAMPLES[0],
+            READ_SAMPLES[1],
+            READ_SAMPLES[0],
+            READ_SAMPLES[1],
+        ];
+        for _ in 0..SAMPLE_ATTEMPTS {
+            if self.receive_long(&head, samples).await {
+                break;
+            }
+        }
+    }
+
+    /// The device has a generator, or is taken for one that has.
+    fn present(&self) -> bool {
+        self.has_generator || self.forced
+    }
+
+    /// What the generator is to put out. Without one it is kept a test
+    /// signal, see `Generator::limit`.
+    fn signal(&self) -> Generator {
+        self.generator
+    }
+
+    /// The trigger and control register: that of the trigger, and the
+    /// output of the generator on.
+    fn control(&self) -> u8 {
+        let output = if self.signal().output {
+            GENERATOR_ON
+        } else {
+            0
+        };
+        self.settings.trigger_register() | output
+    }
+
+    /// Asks the FPGA whether the device has a generator, as the stock
+    /// firmware does at start (`0x0801558c`): the output off, a wait,
+    /// and bit 6 of the status. Not the two bytes of the stock firmware
+    /// in the flash that say otherwise, see `docs/models.md`.
+    async fn detect_generator(&mut self) -> bool {
+        self.write(REG_TRIGGER, &[self.settings.trigger_register()]);
+        Timer::after(GENERATOR_SETTLE).await;
+        self.status().is_some_and(|s| s & STATUS_GENERATOR != 0)
+    }
+
+    fn write_frequency(&mut self) {
+        let word = awg::frequency_word(self.signal().frequency);
+        self.write(REG_GEN_FREQUENCY, &word.to_le_bytes());
+    }
+
+    /// Writes the amplitude, which is none while the output is off: the
+    /// stock firmware writes 0 when it turns the output off.
+    fn write_amplitude(&mut self) {
+        let signal = self.signal();
+        let correction = self.generator_correction();
+        let code = if signal.output {
+            awg::amplitude_code(signal.amplitude, correction)
+        } else {
+            0
+        };
+        self.write(REG_GEN_AMPLITUDE, &code.to_le_bytes());
+    }
+
+    fn write_offset(&mut self) {
+        let code = awg::offset_code(self.signal().offset, self.generator_correction());
+        self.write(REG_GEN_OFFSET, &code.to_le_bytes());
+    }
+
+    /// Writes one period of the wave: 16 bits a sample, the high byte
+    /// first, negated. Twice, as `send_twice` does.
+    fn write_table(&mut self) {
+        let signal = self.signal();
+        for _ in 0..2 {
+            self.cs.set_low();
+            self.spi.write(&WAVE_TABLE);
+            for i in 0..awg::SAMPLES {
+                self.spi.write(&signal.table_bytes(i));
+            }
+            self.cs.set_high();
+        }
+    }
+
+    /// Tells the screen and the remote control what there is of a
+    /// generator; `on` is whether its screen is.
+    async fn publish(&self, on: bool) {
+        let status = GeneratorStatus {
+            present: self.present(),
+            forced: self.forced,
+            on,
+            settings: self.signal(),
+        };
+        GENERATOR.lock(|g| g.set(status));
+        EVENTS.send(Event::Generator).await;
+    }
+
+    /// The factors of the generator from the calibration.
+    fn generator_correction(&self) -> awg::Correction {
+        self.calibration
+            .as_ref()
+            .map_or(awg::Correction::NONE, |c| c.generator())
+    }
+
+    /// Writes what is other in the generator than `old` was, as the
+    /// stock firmware does for each of its settings: the frequency, the
+    /// amplitude or the offset alone; for another wave type the
+    /// frequency, the table and the output bit; for another shape the
+    /// table and the output bit; for the output the amplitude and the
+    /// bit.
+    fn change_generator(&mut self, old: Generator) {
+        let new = self.signal();
+        let wave = new.wave != old.wave;
+        if wave || new.frequency != old.frequency {
+            self.write_frequency();
+        }
+        if new.amplitude != old.amplitude || new.output != old.output {
+            self.write_amplitude();
+        }
+        if new.offset != old.offset {
+            self.write_offset();
+        }
+        let shape = (new.duty, new.symmetry, new.trapezoid, new.custom);
+        if wave || shape != (old.duty, old.symmetry, old.trapezoid, old.custom) {
+            self.write_table();
+            self.write_trigger();
+        } else if new.output != old.output {
+            self.write_trigger();
+        }
+    }
+
+    /// Writes an input stage register the way the stock firmware does:
+    /// with the bit of its relay coil, then without. The relay latches.
+    async fn input_stage(&mut self, ch: usize, reg: u8) {
+        let (value, coil) = self.settings.channels[ch].stage();
+        self.write(reg, &[value | coil]);
+        Timer::after(RELAY_PULSE).await;
+        self.write(reg, &[value]);
+        Timer::after(RELAY_REST).await;
+    }
+
+    /// Sets the sample rate of the time base, as the stock firmware does:
+    /// the divider of the clock, a wait, the divider of the sample clock,
+    /// the acquisition mode. And the samples before and after the
+    /// trigger, which are counted otherwise with the interleaved sampling.
+    async fn set_timebase(&mut self) {
+        let (clock, divider) = self.settings.clock();
+        self.send_twice(&[CLOCK[0], CLOCK[1], clock]);
+        Timer::after(CLOCK_SETTLE).await;
+        self.write(REG_DIVIDER, &divider.to_le_bytes());
+        self.write(REG_MODE, &[self.settings.mode_register()]);
+        self.write_pre_post();
+    }
+
+    /// Writes how many samples to take before and after the trigger.
+    fn write_pre_post(&mut self) {
+        let (pre, post) = self.settings.pre_post();
+        self.write(REG_PRE, &pre.to_le_bytes());
+        self.write(REG_POST, &post.to_le_bytes());
+    }
+
+    /// Writes the trigger and control register.
+    fn write_trigger(&mut self) {
+        self.write(REG_TRIGGER, &[self.control()]);
+    }
+
+    /// The trigger level of `settings` as the FPGA is to have it, in ADC
+    /// counts: what the correction of the channel the trigger is on makes
+    /// the level on the screen of. The stock firmware writes the level of
+    /// the screen as it is, which with a gain of 1.08 is a third of a
+    /// division off at the top. Kept far enough from 0 and 255 for the
+    /// hysteresis.
+    fn trigger_level(&self, settings: &Settings) -> u8 {
+        let correction = self.correction(settings, settings.trigger_channel());
+        let from_zero = (MIDDLE + i32::from(settings.trigger.level) - correction.zero) * GAIN_ONE
+            / correction.gain;
+        (correction.zero + from_zero - correction.shift).clamp(
+            i32::from(TRIGGER_HYSTERESIS),
+            255 - i32::from(TRIGGER_HYSTERESIS),
+        ) as u8
+    }
+
+    /// Writes the trigger level with its two thresholds.
+    fn write_level(&mut self) {
+        let level = self.trigger_level(&self.settings);
+        self.write(
+            REG_LEVEL,
+            &[level - self.hysteresis, level, level + self.hysteresis],
+        );
+    }
+
+    /// Takes the hysteresis from the swing of the channel the trigger is on in `capture`, and writes it if it changed by
+    /// enough to matter. A sweep that waits for its trigger keeps that of the last capture there was.
+    fn adapt_trigger(&mut self, capture: &Capture) {
+        let Some(stats) = capture.channels[capture.settings.trigger_channel()] else {
+            return;
+        };
+        let new = hysteresis(stats.max - stats.min);
+        if new < self.hysteresis || new > self.hysteresis + 1 {
+            self.hysteresis = new;
+            self.write_level();
+        }
+    }
+
+    /// Sets what a change of the trigger changes.
+    fn set_trigger(&mut self) {
+        self.write_trigger();
+        self.write_level();
+    }
+
+    /// Sets all of the generator, in the order of the stock firmware at
+    /// start (`0x080155ce`): amplitude, offset, frequency, the table,
+    /// and the output bit.
+    fn set_generator(&mut self) {
+        self.write_amplitude();
+        self.write_offset();
+        self.write_frequency();
+        self.write_table();
+        self.write_trigger();
+    }
+
+    /// The whole set-up, in the order of the stock firmware's run. See
+    /// "Run and stop" in `docs/fpga.md`.
+    async fn set_up(&mut self) {
+        self.set_timebase().await;
+
+        self.input_stage(0, REG_CH1).await;
+        self.input_stage(1, REG_CH2).await;
+
+        self.set_generator();
+        self.write_level();
+        self.write_offsets();
+    }
+
+    /// Sets what a new V/div or coupling of a channel changes, as the
+    /// stock firmware does: the input stage with its relay pulse, and the
+    /// offset. The trigger level too: it is in ADC counts, which the gain
+    /// of another V/div makes others.
+    async fn set_input(&mut self, ch: usize) {
+        self.input_stage(ch, [REG_CH1, REG_CH2][ch]).await;
+        self.write_offsets();
+        self.write_level();
+    }
+
+    /// Sets what a new position of a channel changes: the offset, and
+    /// the trigger level, which `Settings::set_position` moved with it.
+    fn set_position(&mut self) {
+        self.write_offsets();
+        self.write_level();
+    }
+
+    /// Makes `new` the settings and, while running, writes what is other
+    /// in them than before and starts anew, as the keys do for each
+    /// setting. While stopped only the generator is written, which is
+    /// not a part of an acquisition: the run sets up the rest.
+    async fn apply(&mut self, new: Settings, running: bool) {
+        let old = self.settings;
+        self.settings = new;
+        if !running {
+            return;
+        }
+        let on = |s: &Settings| s.channels.map(|c| c.on);
+        let mut start = true;
+        if on(&new) != on(&old) {
+            // The offsets and gains of both channels are others with
+            // two channels on.
+            self.set_up().await;
+        } else {
+            for ch in 0..2 {
+                // A move alone is the offset and the trigger level,
+                // without the relay, and another probe is nothing.
+                let moved = Input {
+                    position: new.channels[ch].position,
+                    probe: new.channels[ch].probe,
+                    ..old.channels[ch]
+                };
+                if new.channels[ch] == moved {
+                    if new.channels[ch].position != old.channels[ch].position {
+                        self.set_position();
+                    }
+                } else {
+                    self.set_input(ch).await;
+                }
+            }
+            let trigger = new.trigger != old.trigger;
+            let roll = new.roll() != old.roll();
+            // In the roll a move of the trigger writes nothing.
+            let pre = !new.roll() && new.pre_post() != old.pre_post();
+            let rate = new.rate_limit != old.rate_limit || new.interleave != old.interleave;
+            if new.timebase != old.timebase || rate {
+                self.set_timebase().await;
+            } else if roll || pre {
+                self.write_pre_post();
+            }
+            if trigger {
+                self.set_trigger();
+            }
+            // Another probe is nothing to the FPGA: the capture that is
+            // being taken goes on.
+            let wired = |s: &Settings| s.channels.map(|c| Input { probe: 0, ..c });
+            start = wired(&new) != wired(&old)
+                || new.timebase != old.timebase
+                || rate
+                || trigger
+                || roll
+                || pre;
+        }
+        if start {
+            self.start();
+        }
+    }
+
+    /// Copies the samples of a channel of `capture`, which `samples`
+    /// holds and which is numbered `sequence`, into `WAVEFORM`: as the
+    /// screen has them, or, if `as_read`, the bytes of the FPGA without
+    /// any correction.
+    fn waveform(
+        &self,
+        samples: &[u8; MEMORY],
+        capture: Option<&Capture>,
+        sequence: u32,
+        channel: usize,
+        as_read: bool,
+    ) -> Result<(), Refused> {
+        let capture = capture.ok_or(Refused::NoData)?;
+        let settings = &capture.settings;
+        let layout = settings.layout(channel).ok_or(Refused::NoData)?;
+        let correction = self.correction(settings, channel);
+        // Being sent to the host.
+        let mut waveform = WAVEFORM.try_lock().map_err(|_| Refused::Conflict)?;
+        let (first, end) = (usize::from(capture.valid.0), usize::from(capture.valid.1));
+        let points = end.saturating_sub(first).min(DEPTH);
+        waveform.samples.resize(DEPTH, 0);
+        for (n, sample) in waveform.samples[..points].iter_mut().enumerate() {
+            *sample = if as_read {
+                samples[layout.first + (first + n) * layout.step]
+            } else {
+                corrected(raw(samples, layout, correction, first + n), correction)
+            };
+        }
+        waveform.points = points;
+        waveform.settings = *settings;
+        waveform.sequence = sequence;
+        waveform.trigger = if settings.roll() {
+            points as i32
+        } else {
+            settings.pre() as i32 + i32::from(capture.crossing) - first as i32
+        };
+        Ok(())
+    }
+
+    /// Starts an acquisition: 1 for an auto sweep, 0 for one that waits
+    /// for its trigger. A guess of `docs/fpga.md` that it is this write
+    /// that does it.
+    fn start(&mut self) {
+        self.started = self.settings;
+        self.began = Instant::now();
+        // The write address begins at 0 with every start.
+        self.roll_at = 0;
+        self.rolled = 0;
+        let auto = self.settings.trigger.sweep == Sweep::Auto;
+        let roll = if self.settings.roll() { START_ROLL } else { 0 };
+        // Seen on a device: a start that comes after other writes is
+        // not always heard, and the acquisition of before goes on, with
+        // what was set before. One that has nothing written before it
+        // was always heard, so such a start is written once more, see
+        // `START_HEARD`.
+        self.unsure = self.wrote;
+        self.write_start(u8::from(auto) | roll);
+        // Seen on a device: one that has nothing written before it is
+        // not heard either, about once in two hundred, as a read is not
+        // answered. The capture of before then stays complete in the
+        // FPGA, and was read once more and taken for a new one: 16 of
+        // 4000 frames of `WAV:FRAM?` were the one before. A start that
+        // was heard takes the bit of the status away at once, so one
+        // after which it is still there is written again. At the
+        // fastest time bases that may be the new capture, complete
+        // already; then one more is started, and nothing is lost.
+        for _ in 1..ATTEMPTS {
+            if !self.status().is_some_and(|s| s & STATUS_COMPLETE != 0) {
+                break;
+            }
+            self.counters.unheard += 1;
+            self.write_start(u8::from(auto) | roll);
+        }
+        self.wrote = false;
+    }
+
+    /// A register of two bytes as it is, `None` if it is not answered.
+    fn register16(&mut self, reg: u8) -> Option<u16> {
+        let mut value = [0; 2];
+        self.read(reg, &mut value)
+            .then(|| u16::from_le_bytes(value))
+    }
+
+    /// Reads the capture that the status says is complete. `None` if the
+    /// FPGA gave no end address or the samples are not what one channel
+    /// gives.
+    async fn capture(&mut self, samples: &mut Memory) -> Option<Capture> {
+        let Some(end) = self.end() else {
+            self.counters.dropped += 1;
+            return None;
+        };
+        let capture = self.capture_to(samples, end, 0..DEPTH).await;
+        match capture {
+            Some(_) => self.counters.captures += 1,
+            None => self.counters.dropped += 1,
+        }
+        capture
+    }
+
+    /// What there is so far of a capture that was triggered and is not
+    /// complete, of a slow time base: the scan of the stock firmware, and
+    /// the early picture of a `live` sweep. `None` with less than `after`
+    /// samples after the trigger.
+    /// `None` if the FPGA does not say where it is, or there is too
+    /// little after the trigger yet: `samples` are as they were then.
+    /// `Some(None)` if what was read into `samples` is not a capture.
+    ///
+    /// Seen on a device: the write address begins at 0 with every start
+    /// and counts pairs of bytes, the address of the trigger is the write
+    /// address at the trigger, and the capture is complete `bak` samples
+    /// after it. So the capture begins `pre` samples before the trigger
+    /// and what is written of it is known.
+    async fn partial(&mut self, samples: &mut Memory, after: usize) -> Option<Option<Capture>> {
+        let pairs = MEMORY / 2;
+        let valid = |address: u16| Some(usize::from(address)).filter(|&a| a <= pairs);
+        let trigger = self.register16(REG_TRIGGER_ADDRESS).and_then(valid)?;
+        let written = self.register16(REG_END).and_then(valid)?;
+        // A pair is a sample of each channel, or two samples of the one
+        // that is on.
+        let per_pair = if self.started.mode() == 1 { 1 } else { 2 };
+        let pre = self.started.pre();
+        let end = (trigger + (DEPTH - pre) / per_pair) % pairs;
+        let since_trigger = (written + pairs - trigger) % pairs * per_pair;
+        let available = (pre + since_trigger).min(DEPTH);
+        if available < pre + after {
+            return None;
+        }
+        Some(self.capture_to(samples, end as u16, 0..available).await)
+    }
+
+    /// How many samples after the trigger the capture that is complete
+    /// has, by the two addresses, if it is not what was written for it.
+    /// Seen on a device: after `pre` and `bak` were written three times
+    /// in three seconds the captures went on with the `bak` of the
+    /// second time, a write that was not heard, see `docs/quirks.md`.
+    /// Only where the two change, at the slow time bases; the addresses
+    /// were not looked at elsewhere.
+    fn wrong_post(&mut self) -> Option<usize> {
+        if self.started.timebase < timebase::SCAN_FROM && !self.started.live() {
+            return None;
+        }
+        let pairs = MEMORY / 2;
+        let trigger = usize::from(self.register16(REG_TRIGGER_ADDRESS)?);
+        let end = usize::from(self.register16(REG_END)?);
+        if trigger > pairs || end > pairs {
+            return None;
+        }
+        let per_pair = if self.started.mode() == 1 { 1 } else { 2 };
+        let post = (end + pairs - trigger) % pairs * per_pair;
+        let written = DEPTH - self.started.pre();
+        (post.abs_diff(written) > 2 * per_pair).then_some(post)
+    }
+
+    /// The newest samples of the roll mode, in which the FPGA writes
+    /// into its ring without a trigger and without an end: the capture
+    /// that would end where the FPGA writes now. `None` if the FPGA does
+    /// not say where that is, or there is next to nothing yet; `None`
+    /// and `Some(None)` as with `partial`.
+    ///
+    /// Seen on a device: the write address begins at 0 with the start,
+    /// goes up with the sample rate and round the ring, and the bytes
+    /// before it are the samples just taken. How many there are since
+    /// the start is counted here, from one call to the next, which have
+    /// to be closer than the ring is long: 3 s at the fastest roll.
+    async fn rolling(&mut self, samples: &mut Memory) -> Option<Option<Capture>> {
+        let pairs = MEMORY / 2;
+        let written = self
+            .register16(REG_END)
+            .map(usize::from)
+            .filter(|&a| a <= pairs)?;
+        let per_pair = if self.started.mode() == 1 { 1 } else { 2 };
+        let new = (written + pairs - self.roll_at) % pairs * per_pair;
+        self.roll_at = written;
+        self.rolled = (self.rolled + new).min(DEPTH);
+        if self.rolled < EDGE_WINDOW {
+            return None;
+        }
+        Some(
+            self.capture_to(samples, written as u16, DEPTH - self.rolled..DEPTH)
+                .await,
+        )
+    }
+
+    /// Reads the capture that ends at `end`, in pairs of bytes, and looks
+    /// at its samples `valid`; the others are not written yet, or are
+    /// from before the start.
+    async fn capture_to(
+        &mut self,
+        samples: &mut Memory,
+        end: u16,
+        valid: Range<usize>,
+    ) -> Option<Capture> {
+        let settings = self.started;
+        let level = self.trigger_level(&settings);
+        // One channel: every byte is a sample, and the capture is the
+        // last `DEPTH` bytes before the end. Both: the whole ring, which
+        // begins where it ends, channel 1 at the even addresses.
+        let both = settings.mode() == 1;
+        let bytes = if both { MEMORY } else { DEPTH };
+        let start = (usize::from(end) * 2 + MEMORY - bytes) % MEMORY;
+        let samples = &mut samples[..bytes];
+        self.samples(start as u16, samples).await;
+
+        // A capture the FPGA took of both channels in turn while one was
+        // off, see "A write may not be heard either" in `docs/quirks.md`:
+        // zero in every second byte and not in the others. Zero in every
+        // byte is a signal below the ADC's range, and is kept.
+        if !both && valid.len() == DEPTH {
+            let (even, odd) = samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .fold((true, true), |(e, o), pair| {
+                    (e && pair[0] == 0, o && pair[1] == 0)
+                });
+            if even != odd {
+                return None;
+            }
+        }
+
+        let mut channels = [None; 2];
+        let mut levels = [None; 2];
+        let mut timing = [None; 2];
+        for (ch, stats) in channels.iter_mut().enumerate() {
+            let Some(layout) = settings.layout(ch) else {
+                continue;
+            };
+            // Measured as the trace and `WAV:DATA?` have the samples:
+            // with what is added to the even and to the odd ones with
+            // the interleaved sampling, then the shift and the gain.
+            let correction = self.correction(&settings, ch);
+            let zero = correction.zero - correction.shift;
+            let at = |i: usize| raw(samples, layout, correction, i).clamp(0, 255) as u8;
+            let mut measured = measure::levels(&at, valid.clone(), zero);
+            // A second pass over the samples, which a capture that is
+            // only drawn can do without.
+            if crate::ui::measuring() {
+                measure::edges(&at, valid.clone(), &mut measured);
+            }
+            // The bytes as read, for what compares them with the ADC's
+            // range, the trigger level or the other half: the same
+            // without the interleaved sampling.
+            let read = if correction.interleave.is_some() {
+                let as_read = |i: usize| samples[layout.first + i * layout.step];
+                measure::levels(&as_read, valid.clone(), zero)
+            } else {
+                measured
+            };
+            *stats = Some(Stats {
+                min: read.min,
+                max: read.max,
+                mean: (read.mean / 10) as u8,
+            });
+            let scaled = |tenths: i32| (tenths * correction.gain + GAIN_ONE / 2) >> GAIN_BITS;
+            let shown = |tenths: i32| scaled(tenths - 10 * zero);
+            levels[ch] = Some(Levels {
+                min: shown(10 * i32::from(measured.min)),
+                max: shown(10 * i32::from(measured.max)),
+                mean: shown(measured.mean),
+                rms: scaled(measured.rms as i32),
+            });
+            timing[ch] = Some(Timing {
+                period: measured.period,
+                duty: measured.duty,
+                rise: measured.rise,
+                fall: measured.fall,
+            });
+        }
+
+        // How the two halves of the ADC differ, at the low level of the
+        // signal and at the high one: an offset between them is the same
+        // at both, a gain is not.
+        let halves = settings.interleaved().then(|| {
+            let stats = channels.iter().flatten().next();
+            let (min, max) = stats.map_or((0, 255), |s: &Stats| (s.min, s.max));
+            let flat = max - min < 2 * TRIGGER_HYSTERESIS;
+            let middle = min + (max - min) / 2;
+            // By level and by half: the sum and the number of samples.
+            let mut sums = [[(0i32, 0i32); 2]; 2];
+            for (i, &s) in samples.iter().enumerate() {
+                let sum = &mut sums[usize::from(!flat && s >= middle)][i % 2];
+                *sum = (sum.0 + i32::from(s), sum.1 + 1);
+            }
+            sums.map(|[even, odd]| {
+                (even.1 > 0 && odd.1 > 0).then(|| {
+                    let level = (even.0 + odd.0) / (even.1 + odd.1);
+                    let difference = even.0 * 10 / even.1 - odd.0 * 10 / odd.1;
+                    (level as u8, difference as i16)
+                })
+            })
+        });
+
+        // The channel the trigger is on is on, so it has a layout.
+        let layout = settings.layout(settings.trigger_channel())?;
+        let at = |i: usize| samples[layout.first + i * layout.step];
+        let pre = settings.pre();
+        let slope = settings.trigger.slope;
+        let crosses = |i: usize| {
+            let (before, after) = (at(i - 1), at(i));
+            let rising = before < level && after >= level;
+            let falling = before > level && after <= level;
+            match slope {
+                Slope::Rising => rising,
+                Slope::Falling => falling,
+                Slope::Either => rising || falling,
+            }
+        };
+        // None in the roll, which has no trigger.
+        let window = pre - EDGE_WINDOW..pre + EDGE_WINDOW;
+        let seen = valid.start < window.start && window.end <= valid.end && !settings.roll();
+        let edge = window
+            .filter(|&i| seen && crosses(i))
+            .min_by_key(|&i| i.abs_diff(pre));
+        let crossing = edge.map_or(pre, |i| {
+            let to_level = level.abs_diff(at(i - 1));
+            let step = at(i).abs_diff(at(i - 1));
+            // Less than half way along the step: nearer to the sample
+            // before.
+            if u16::from(to_level) * 2 < u16::from(step) {
+                i - 1
+            } else {
+                i
+            }
+        });
+        let from_pre = |i: usize| (i as i32 - pre as i32) as i8;
+
+        // Every rising edge of the capture: one is counted when a sample
+        // is at the level or above after one was below the hysteresis.
+        let mut armed = false;
+        let mut first = 0;
+        let mut last = 0;
+        let mut edges = 0;
+        for i in valid.clone() {
+            let s = at(i);
+            if s < level - TRIGGER_HYSTERESIS {
+                armed = true;
+            } else if armed && s >= level {
+                armed = false;
+                if edges == 0 {
+                    first = i;
+                }
+                last = i;
+                edges += 1;
+            }
+        }
+        let period = (edges >= 2).then(|| ((last - first) * 10 / (edges - 1)) as u16);
+
+        let mut capture = Capture {
+            settings,
+            valid: (valid.start as u16, valid.end as u16),
+            edge: edge.map(from_pre),
+            crossing: from_pre(crossing),
+            period,
+            first_edge: (edges >= 1).then_some(first as u16),
+            halves,
+            channels,
+            levels,
+            timing,
+            peak: None,
+        };
+        // Those may have changed since the start.
+        capture.show_as(&self.settings);
+        Some(capture)
+    }
+}
+
+/// What is done to a sample before it is shown: `shift` is added, then
+/// the distance from `zero`, where 0 V is, is multiplied by `gain`, in
+/// 1/1024.
+#[derive(Clone, Copy)]
+struct Correction {
+    shift: i32,
+    zero: i32,
+    gain: i32,
+    /// With the interleaved sampling: what is added before all else to
+    /// the even samples and to the odd ones.
+    interleave: Option<[i32; 2]>,
+}
+
+/// A sample with the correction. The gain as the stock firmware does it
+/// for one channel, see "How it is applied" in `docs/calibration.md`.
+fn corrected(sample: i32, correction: Correction) -> u8 {
+    (counts(sample, correction) + correction.zero).clamp(0, 255) as u8
+}
+
+/// The sample `i` of a channel as the FPGA gave it, with what is added
+/// to the even and to the odd ones with the interleaved sampling. The
+/// capture begins at an even address, so `i` is odd where the address
+/// is.
+fn raw(samples: &[u8], layout: Layout, correction: Correction, i: usize) -> i32 {
+    let s = i32::from(samples[layout.first + i * layout.step]);
+    correction.interleave.map_or(s, |add| s + add[i % 2])
+}
+
+/// Shows on the two LEDs whether the scope runs, and sets it up and
+/// starts it if it does: the relays too, as the stock firmware does on a
+/// run.
+async fn run(fpga: &mut Fpga, led_run: &mut Output, led_stop: &mut Output, on: bool) {
+    if on {
+        fpga.set_up().await;
+        fpga.start();
+        led_stop.set_low();
+        led_run.set_high();
+        println!("scope: running");
+    } else {
+        led_run.set_low();
+        led_stop.set_high();
+        println!("scope: stopped");
+    }
+}
+
+/// What the scope stands still for: the multimeter, the screen of the
+/// generator, and whether it ran before and is to run again after.
+struct Standby {
+    meter: bool,
+    awg: bool,
+    resume: bool,
+}
+
+/// The LEDs of `Run/Stop` with the screen of the generator on, as in the
+/// stock firmware: the one of the run while the output is on, the other
+/// while it is off.
+fn generator_leds(fpga: &Fpga, led_run: &mut Output, led_stop: &mut Output) {
+    let output = fpga.generator.output;
+    led_run.set_level(output);
+    led_stop.set_level(!output);
+}
+
+/// Does what is asked of the generator: sets it, writes what changed to
+/// the FPGA, enters or leaves its screen, for which the scope stands
+/// still as for the multimeter, and tells the screen.
+async fn ask_generator(
+    fpga: &mut Fpga,
+    set: GeneratorSet,
+    standby: &mut Standby,
+    running: &mut bool,
+    state: &mut State,
+    led_run: &mut Output,
+    led_stop: &mut Output,
+) -> Result<(), Refused> {
+    let old = fpga.signal();
+    let was = fpga.present();
+    let mut on = standby.awg;
+    match set {
+        GeneratorSet::Force(force) => {
+            fpga.forced = force;
+            println!(
+                "generator: {}",
+                if force {
+                    "taken for one that is there"
+                } else {
+                    "as the FPGA says"
+                }
+            );
+        }
+        GeneratorSet::Reset => fpga.generator = Generator::START,
+        GeneratorSet::Mode(mode) => on = mode,
+        // Without a generator only what the test signal has: its
+        // frequency and its duty cycle. What it is anyway is not
+        // refused.
+        GeneratorSet::Step { parameter, .. } | GeneratorSet::Value(parameter, _)
+            if !was && !awg::TEST_PARAMETERS.contains(&parameter) =>
+        {
+            return Err(Refused::Missing);
+        }
+        GeneratorSet::Output(Some(true)) | GeneratorSet::Wave(Some(Wave::Square)) if !was => {}
+        GeneratorSet::Output(_) | GeneratorSet::Wave(_) | GeneratorSet::Custom if !was => {
+            return Err(Refused::Missing);
+        }
+        GeneratorSet::Output(output) => {
+            fpga.generator.output = output.unwrap_or(!fpga.generator.output)
+        }
+        GeneratorSet::Wave(wave) => {
+            let wave = wave.unwrap_or(fpga.generator.wave.step(true));
+            fpga.generator.set_wave(wave);
+        }
+        GeneratorSet::Step {
+            parameter,
+            up,
+            step,
+        } => fpga.generator.step(parameter, up, step),
+        GeneratorSet::Value(parameter, value) => fpga
+            .generator
+            .set(parameter, value)
+            .map_err(|_| Refused::Range)?,
+        GeneratorSet::Custom => fpga.generator.custom = fpga.generator.custom.wrapping_add(1),
+    }
+    if !fpga.present() {
+        fpga.generator.limit();
+    }
+    let new = fpga.signal();
+    if new != old {
+        println!(
+            "generator: {} {} Hz, {} mV, offset {} mV, duty {} %, symmetry {} %, trapezoid {} {} {} %, output {}",
+            new.wave.name(),
+            new.frequency,
+            new.amplitude,
+            new.offset,
+            new.duty,
+            new.symmetry,
+            new.trapezoid[0],
+            new.trapezoid[1],
+            new.trapezoid[2],
+            if new.output { "on" } else { "off" }
+        );
+        // With or without a generator: all of it.
+        if fpga.present() == was {
+            fpga.change_generator(old);
+        } else {
+            fpga.set_generator();
+        }
+    }
+    if on != standby.awg {
+        standby.awg = on;
+        if standby.meter {
+            // The scope stands still already, and goes on when the
+            // multimeter is left.
+        } else if on {
+            standby.resume = *running;
+            *running = false;
+            *state = State::Stopped;
+            println!("scope: stopped for the generator");
+        } else {
+            if standby.resume && !*running {
+                *running = true;
+                *state = State::Waiting;
+            }
+            run(fpga, led_run, led_stop, *running).await;
+        }
+    }
+    if standby.awg {
+        generator_leds(fpga, led_run, led_stop);
+    }
+    fpga.publish(standby.awg).await;
+    Ok(())
+}
+
+/// Does the zero calibration and goes on as before: tells the screen
+/// that it runs and how it went. The keys pressed meanwhile are dropped
+/// by the caller, see `Command::scope_key`.
+async fn zero(fpga: &mut Fpga, samples: &mut Memory, running: bool) -> bool {
+    EVENTS.send(Event::State(State::Calibrating)).await;
+    let ok = fpga.calibrate_zero(samples).await;
+    println!(
+        "scope: zero calibration {}",
+        if ok { "done" } else { "failed" }
+    );
+    // What was found is kept in any case, as it is used.
+    crate::storage::save_zero(&fpga.zero());
+    if running {
+        fpga.set_up().await;
+        fpga.start();
+    }
+    EVENTS.send(Event::Calibrated(ok)).await;
+    ok
+}
+
+/// Does the auto set and runs, or goes on as before if it found no
+/// signal: tells the screen that it searches and what is set after it.
+/// The keys pressed meanwhile are dropped by the caller, see
+/// `Command::scope_key`.
+async fn auto_set(
+    fpga: &mut Fpga,
+    samples: &mut Memory,
+    led_run: &mut Output,
+    led_stop: &mut Output,
+    running: &mut bool,
+) -> bool {
+    EVENTS.send(Event::State(State::Searching)).await;
+    let ok = fpga.auto_set(samples).await;
+    if ok {
+        *running = true;
+        // The spectrum where `Enter` puts it for the V/div found.
+        if fpga.settings.fft() {
+            fpga.settings.move_spectrum(None);
+        }
+    }
+    run(fpga, led_run, led_stop, *running).await;
+    EVENTS.send(Event::Settings(fpga.settings)).await;
+    EVENTS.send(Event::AutoSet(ok)).await;
+    ok
+}
+
+/// A capture as columns of the screen, with the correction and with
+/// the sample `crossing` after where the trigger should be as the first
+/// of the column `position` right of the middle. A roll has its newest
+/// sample in the last column.
+///
+/// The edge that triggered is not at a fixed sample: it falls on `pre` or
+/// one before, as it comes against the sample clock (seen on a device).
+/// Counting from where the edge was found keeps the trace still. The
+/// crossing is put at the border of two columns: a square wave of 1 kHz
+/// has an edge every 12.5 columns, so with the rising ones at a border
+/// the falling ones are in the middle of a column, and neither changes
+/// its column for a sample more or less.
+///
+/// A column is what the signal passes through in its time: the samples
+/// in it, and the two points at its borders, each on the straight line
+/// between the samples next to it. With four samples to a column that is
+/// those four and the last of the column before, so that the trace is
+/// one line and an edge is drawn however it falls; with a sample every
+/// 40 columns it is that line.
+///
+/// False if the screen is left as it was: a part of a slow acquisition
+/// that has nothing new for the spectrum.
+fn to_trace(
+    samples: &mut Memory,
+    capture: &Capture,
+    corrections: [Correction; 2],
+    position: i16,
+    view: View,
+    average: &mut SpectrumAverage,
+    shown: Shown,
+) -> bool {
+    if view == View::Fft {
+        return to_spectrum(samples, capture, corrections, average, shown);
+    }
+    let samples = samples.as_slice();
+    let xy = view == View::Xy;
+    let settings = &capture.settings;
+    // A column is `step` long and a sample `unit`, in the same measure.
+    let (step, unit) = timebase::samples_per_column(settings.timebase, settings.sample_period());
+    let position = i32::from(position.clamp(-POSITION_LIMIT, POSITION_LIMIT));
+    // The sample that is the first of the column `middle`: the trigger,
+    // or in the roll, which has none, the one after the newest, right of
+    // the last column.
+    let (trigger, middle) = if settings.roll() {
+        (DEPTH as i32, COLUMNS as i32)
+    } else {
+        (
+            settings.pre() as i32 + i32::from(capture.crossing),
+            COLUMNS as i32 / 2 + position,
+        )
+    };
+    SCREEN.lock(|screen| {
+        let screen = &mut *screen.borrow_mut();
+        let number = screen
+            .capture
+            .map_or(0, |(number, _)| number.wrapping_add(1));
+        let mut capture = *capture;
+        capture.settings.view = view;
+        screen.capture = Some((number, capture));
+        let picture = &mut screen.picture;
+        if xy {
+            picture.traces = false;
+            picture.len = 0;
+            let (Some(x), Some(y)) = (settings.layout(0), settings.layout(1)) else {
+                return;
+            };
+            // The samples of the columns of the screen, of those there are.
+            let at =
+                |column: i32| ((trigger - 1) * unit + (column - middle) * step).div_euclid(unit);
+            let first = at(0).max(i32::from(capture.valid.0)).max(0);
+            let end = (at(COLUMNS as i32) + 1)
+                .min(i32::from(capture.valid.1))
+                .min(DEPTH as i32);
+            if first >= end {
+                return;
+            }
+            let every = ((end - first) as usize).div_ceil(XY_POINTS);
+            for (n, i) in (first as usize..end as usize).step_by(every).enumerate() {
+                picture.points[n] = (
+                    corrected(raw(samples, x, corrections[0], i), corrections[0]),
+                    corrected(raw(samples, y, corrections[1], i), corrections[1]),
+                );
+                picture.len = n as u16 + 1;
+            }
+            return;
+        }
+        picture.traces = true;
+        picture.len = 0;
+        for (ch, correction) in corrections.into_iter().enumerate() {
+            let columns = picture.trace_mut(ch);
+            let Some(layout) = settings.layout(ch) else {
+                columns.fill(NO_COLUMN);
+                continue;
+            };
+            // Within the capture by `POSITION_LIMIT`; kept there anyway.
+            let sample = |i: i32| {
+                let i = i.clamp(0, DEPTH as i32 - 1) as usize;
+                raw(samples, layout, correction, i)
+            };
+            let between = |point: i32| {
+                let (i, part) = (point.div_euclid(unit), point.rem_euclid(unit));
+                let (before, after) = (sample(i), sample(i + 1));
+                before + (after - before) * part / unit
+            };
+            for (n, column) in columns.iter_mut().enumerate() {
+                let from = (trigger - 1) * unit + (n as i32 - middle) * step;
+                let to = from + step;
+                // Not written yet, in a slow acquisition that still runs,
+                // or from before the start of a roll.
+                if from.div_euclid(unit) < i32::from(capture.valid.0)
+                    || to.div_euclid(unit) >= i32::from(capture.valid.1)
+                {
+                    *column = NO_COLUMN;
+                    continue;
+                }
+                let (first, last) = (between(from), between(to));
+                let (min, max) = (from.div_euclid(unit) + 1..=to.div_euclid(unit))
+                    .map(sample)
+                    .fold((first.min(last), first.max(last)), |(lo, hi), s| {
+                        (lo.min(s), hi.max(s))
+                    });
+                *column = (corrected(min, correction), corrected(max, correction));
+            }
+        }
+    });
+    true
+}
+
+/// How long the last spectrum took, in us, for the console: all of it,
+/// and the FFT.
+static SPECTRUM_US: AtomicU32 = AtomicU32::new(0);
+static FFT_US: AtomicU32 = AtomicU32::new(0);
+
+/// The sample of a trace at the top of the grid: four divisions above
+/// the middle.
+const GRID_TOP: i32 = MIDDLE + 100;
+
+/// A sample with the gain correction, in counts from 0 V, without the
+/// limits of the screen.
+fn counts(sample: i32, correction: Correction) -> i32 {
+    let from_zero = (sample + correction.shift - correction.zero) * correction.gain;
+    (from_zero + GAIN_ONE / 2) >> GAIN_BITS
+}
+
+/// How a capture comes to `to_trace`, for the average of the spectrum.
+/// The acquisition is told by `Fpga::began`, the time of its start; the
+/// capture by its number, `Status::sequence`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// A new capture that is complete: it goes into the average, unless
+    /// a part of it went in already.
+    New(Instant, u32),
+    /// The capture that is held, shown anew: the average as it is,
+    /// unless the settings changed.
+    Again(u32),
+    /// A part of a slow acquisition, or the roll. With the spectrum, the
+    /// first part that has all the samples of the FFT goes into the
+    /// average as the capture would; the others leave the screen as it
+    /// is.
+    Partial(Instant, u32),
+}
+
+/// The average of the spectra of the captures, with the settings it is
+/// of.
+struct SpectrumAverage {
+    bins: fft::Average,
+    of: Settings,
+    /// The acquisition a part of which went into the average, see
+    /// `Shown::Partial`.
+    counted: Option<Instant>,
+}
+
+impl SpectrumAverage {
+    const fn new() -> Self {
+        Self {
+            bins: fft::Average::new(),
+            of: Settings::START,
+            counted: None,
+        }
+    }
+
+    /// Of the settings, those that change the levels of a spectrum: not
+    /// the view, since a capture held while stopped may be of another
+    /// one, nor the position of the trigger, nor the trigger, nor the
+    /// frequency scale, nor where the spectrum is on the screen, nor the
+    /// probes: the levels are in counts, and become dBV when they are
+    /// drawn.
+    fn key(settings: &Settings) -> Settings {
+        Settings {
+            channels: settings.channels.map(|c| Input { probe: 0, ..c }),
+            view: View::Fft,
+            position: 0,
+            trigger: Settings::START.trigger,
+            log_frequency: false,
+            fft_reference: 0,
+            fft_scale: 0,
+            ..*settings
+        }
+    }
+
+    /// Puts into `buf` what was shown last, for a capture with
+    /// `settings` that has no spectrum of its own yet. False if there is
+    /// none, or only one of other settings.
+    fn again(&self, buf: &mut [u8; fft::BYTES], settings: &Settings) -> bool {
+        let there = self.bins.count() > 0 && Self::key(settings) == self.of;
+        if there {
+            self.bins.show(buf);
+        }
+        there
+    }
+
+    /// Puts into `buf`, the spectrum of a capture with `settings`, what
+    /// is to be shown of it: the spectrum averaged with those before,
+    /// which start anew if the settings are others. `new` adds it to
+    /// them.
+    fn take(&mut self, buf: &mut [u8; fft::BYTES], settings: &Settings, new: bool) {
+        let key = Self::key(settings);
+        if key != self.of {
+            self.of = key;
+            self.bins.clear();
+        }
+        if new || self.bins.count() == 0 {
+            match settings.fft_average {
+                fft::MAX_HOLD => self.bins.hold(buf),
+                n => self.bins.add(buf, n),
+            }
+        } else {
+            self.bins.show(buf);
+        }
+    }
+}
+
+impl SpectrumAverage {}
+
+/// dB/div of the spectrum after `db`, for the key.
+fn next_scale(db: u8) -> u8 {
+    let at = fft::SCALES.iter().position(|&s| s == db).unwrap_or(0);
+    fft::SCALES[(at + 1) % fft::SCALES.len()]
+}
+
+/// The number of spectra averaged after `n`, for the key.
+fn next_average(n: u8) -> u8 {
+    let at = fft::AVERAGES.iter().position(|&a| a == n).unwrap_or(0);
+    fft::AVERAGES[(at + 1) % fft::AVERAGES.len()]
+}
+
+/// The spectrum of a capture for the screen, in place of the trace of
+/// its channel: 1024 samples about the trigger, at the top of the grid
+/// and dB/div of `Settings::fft_grid`, and at 1, 2 or 5 Hz/div times a power of ten up to half the sample
+/// rate (`fft::division_mhz`), as the trace of a column is drawn: from
+/// where the one before ended to the highest bin in it. With the peak
+/// in the capture. Nothing if both channels are on, whose samples fill
+/// the memory, or if the samples about the trigger are not all there and
+/// no spectrum of the same settings was shown before.
+///
+/// A part of a slow acquisition is shown, and goes into the average, once
+/// it has those samples, which are then those of the complete capture:
+/// the spectrum is there long before the capture is complete. False, and
+/// the screen as it is, for the parts before and after that.
+fn to_spectrum(
+    samples: &mut Memory,
+    capture: &Capture,
+    corrections: [Correction; 2],
+    average: &mut SpectrumAverage,
+    shown: Shown,
+) -> bool {
+    let started = Instant::now();
+    let mut capture = *capture;
+    capture.peak = None;
+    let settings = capture.settings;
+    let ch = match settings.channels.map(|c| c.on) {
+        [true, false] => Some(0),
+        [false, true] => Some(1),
+        _ => None,
+    };
+    let (valid, trigger) = (
+        (usize::from(capture.valid.0), usize::from(capture.valid.1)),
+        settings.pre() as i32 + i32::from(capture.crossing),
+    );
+    // The samples of the FFT, where they are in the complete capture.
+    let first = (trigger.max(0) as usize)
+        .saturating_sub(fft::POINTS / 2)
+        .min(DEPTH - fft::POINTS);
+    let there = valid.0 <= first && first + fft::POINTS <= valid.1;
+    let new = match shown {
+        Shown::Partial(began, _) => {
+            if !there || average.counted == Some(began) {
+                return false;
+            }
+            average.counted = Some(began);
+            true
+        }
+        // Not again, if a part of it went in.
+        Shown::New(began, _) => average.counted.take() != Some(began),
+        Shown::Again(_) => false,
+    };
+    let (samples, buf) = samples.spectrum_parts();
+    let done = ch.and_then(|ch| {
+        let layout = settings.layout(ch)?;
+        if !there {
+            // The part of a scan that is held: the spectrum on the
+            // screen is of the acquisition before, and is drawn as the
+            // settings are now.
+            return average.again(buf, &settings).then_some((ch, &*buf));
+        }
+        let correction = corrections[ch];
+        let begun = Instant::now();
+        fft::spectrum(buf, settings.fft_window, |n| {
+            counts(raw(samples, layout, correction, first + n), correction)
+        });
+        FFT_US.store(begun.elapsed().as_micros() as u32, Ordering::Relaxed);
+        average.take(buf, &settings, new);
+        Some((ch, &*buf))
+    });
+    // For `ui`: that its spectrum is on the screen, or nothing.
+    capture.settings.view = if done.is_some() { View::Fft } else { View::Yt };
+    SCREEN.lock(|screen| {
+        let screen = &mut *screen.borrow_mut();
+        let picture = &mut screen.picture;
+        picture.clear(false);
+        if let Some((ch, buf)) = done {
+            let input = &settings.channels[ch];
+            let offset = fft::dbv_offset(input.division_mv());
+            let (top, count) = settings.fft_grid();
+            // A level on the screen: `count` hundredths of a dB to a
+            // count.
+            let y = |k: usize| {
+                let level = i32::from(fft::level(buf, k.min(fft::BINS - 1)));
+                if level == i32::from(fft::SILENT) {
+                    -1
+                } else {
+                    GRID_TOP - (top - level - offset).div_euclid(count)
+                }
+            };
+            let axis = settings.axis();
+            // The logarithmic scale ends at bin 512, which is not kept:
+            // up to bin 511.
+            let last_place = ((fft::BINS - 1) << 16) as u32;
+            // At a place in bins, in 1/65536.
+            let between = |place: u32| {
+                let (k, part) = ((place >> 16) as usize, (place & 0xffff) as i32);
+                let (before, after) = (y(k), y(k + 1));
+                before + (((after - before) * part) >> 16)
+            };
+            // The trace, and the level of each column for the cursors
+            // where the trace of the channel that is off would be: that
+            // of the highest bin from the left edge of the column on, or
+            // of the bin nearest to it if the column is narrower than a
+            // bin. Without the DC, bin 0, if the column has bin 1 too.
+            // One loop, so that each place is had once.
+            let [trace, levels] = picture.traces_mut(ch);
+            let mut to = axis.place(0);
+            for n in 0..COLUMNS {
+                let from = to;
+                to = axis.place(n as u32 + 1);
+                if from >= last_place {
+                    levels[n] = fft::SILENT.to_le_bytes().into();
+                    continue;
+                }
+                let to = to.min(last_place);
+                let (first, last) = (between(from), between(to));
+                let (min, max) = ((from >> 16) as usize + 1..=(to >> 16) as usize)
+                    .map(y)
+                    .fold((first.min(last), first.max(last)), |(lo, hi), v| {
+                        (lo.min(v), hi.max(v))
+                    });
+                trace[n] = (min.clamp(0, 255) as u8, max.clamp(0, 255) as u8);
+                let last_bin = ((to - 1) >> 16) as usize;
+                let bins = (((from + 0xffff) >> 16) as usize).max(last_bin.min(1))..=last_bin;
+                let nearest = ((from + 0x8000) >> 16) as usize;
+                let level = bins
+                    .map(|k| fft::level(buf, k.min(fft::BINS - 1)))
+                    .max()
+                    .unwrap_or_else(|| fft::level(buf, nearest.min(fft::BINS - 1)));
+                let level = if level == fft::SILENT {
+                    level
+                } else {
+                    (i32::from(level) + offset).clamp(-32767, 32767) as i16
+                };
+                levels[n] = level.to_le_bytes().into();
+            }
+            picture.levels = (1 - ch) as u8;
+            let end = (axis.place(COLUMNS as u32) >> 16) as usize + 2;
+            capture.peak = fft::peak(buf, end, settings.fft_window).map(|(at, level)| Peak {
+                mhz: axis.bin_mhz(at),
+                dbv: level + offset,
+            });
+        }
+        let number = screen
+            .capture
+            .map_or(0, |(number, _)| number.wrapping_add(1));
+        screen.capture = Some((number, capture));
+    });
+    SPECTRUM_US.store(started.elapsed().as_micros() as u32, Ordering::Relaxed);
+    true
+}
+
+/// The letter and the digit of the model, `C` and `7` of `2C72`: D with
+/// a generator, which the FPGA tells, and 4 or 7 for 40 MHz or 70 MHz,
+/// which only the end of the serial number tells, `-40` or `-70`; `x`
+/// if there is none.
+pub fn model(generator: bool, serial: &str) -> (char, char) {
+    let letter = if generator { 'D' } else { 'C' };
+    let digit = match serial.rsplit_once('-') {
+        Some((_, "40")) => '4',
+        Some((_, "70")) => '7',
+        _ => 'x',
+    };
+    (letter, digit)
+}
+
+/// Sets the scope up and runs it: reads every capture, sends some to the
+/// screen, starts the next. `Run/Stop` stops and starts it.
+pub async fn task(pins: Pins) {
+    let mut fpga = Fpga::new(pins.cs);
+    // As they were when the device was turned off.
+    if let Some(saved) = crate::storage::settings() {
+        fpga.settings = saved.settings;
+        STATUS.lock(|s| {
+            s.set(Status {
+                settings: saved.settings,
+                ..s.get()
+            })
+        });
+    }
+    if let Some(zero) = crate::storage::zero() {
+        fpga.zero_trim = zero.trim;
+        fpga.interleave_trim = zero.interleave;
+    }
+    let saved = crate::storage::settings();
+    if let Some(saved) = saved {
+        fpga.generator = saved.generator;
+    }
+    let mut led_run = pins.led_run;
+    let mut led_stop = pins.led_stop;
+    // Held for good: dropping it would turn PB4 into an input.
+    let mut config = pins.config;
+    let mut samples = Memory::new();
+    // 2 KB: in the memory of the task, which is static.
+    let mut average = SpectrumAverage::new();
+
+    // First, as in the stock firmware. Into the memory of the samples,
+    // which no capture needs yet, and which is cleared again after.
+    // Does not fail: the size is checked.
+    const _: () = assert!(MEMORY >= ufm::SIZE);
+    let record = samples.first_chunk_mut().unwrap();
+    let calibration = fpga.read_calibration(&mut config, record).await;
+    samples.fill(0);
+    let serial = match calibration {
+        Ok(calibration) => {
+            let factors = calibration.current_factors();
+            println!(
+                "dmm: factors of the current ranges {}/1024, {}/1024, {}/1024",
+                factors[0], factors[1], factors[2]
+            );
+            crate::dmm::set_factors(factors);
+            let serial = calibration.serial();
+            fpga.calibration = Some(calibration);
+            serial
+        }
+        Err(e) => {
+            println!("calibration: not read from the UFM: {:?}", e);
+            None
+        }
+    };
+    println!(
+        "scope: offsets {} {}, gain {}/1024",
+        fpga.offset(0),
+        fpga.offset(1),
+        fpga.gain(&fpga.settings, 0)
+    );
+
+    let version = fpga.version();
+    VERSION.lock(|v| v.set(version));
+    match version {
+        Some(v) => println!("FPGA version: {:02x?}", v),
+        None => println!("FPGA version: no answer"),
+    }
+    EVENTS.send(Event::Fpga { version, serial }).await;
+    match fpga.status() {
+        Some(s) => println!("FPGA status at start: {:02x}", s),
+        None => println!("FPGA status at start: no answer"),
+    }
+
+    fpga.has_generator = fpga.detect_generator().await;
+    println!(
+        "generator: {}",
+        if fpga.has_generator {
+            "there is one"
+        } else {
+            "none, the output has the test signal"
+        }
+    );
+
+    // USB waits for this, see `usb::identify`.
+    crate::usb::identify(serial, fpga.has_generator);
+    // After it: the 5 KB take the console 0.4 s, which USB would wait
+    // for too (seen on a device).
+    if let Some(calibration) = &fpga.calibration {
+        calibration.print();
+    }
+
+    if !fpga.present() {
+        fpga.generator.limit();
+    }
+
+    fpga.set_up().await;
+    fpga.start();
+    let mut running = true;
+    led_stop.set_low();
+    led_run.set_high();
+    println!("scope: running");
+    // What the scope stands still for.
+    let mut standby = Standby {
+        meter: false,
+        awg: false,
+        resume: false,
+    };
+    let mut state = State::Waiting;
+    // The screen of the generator, if it was on when the device was
+    // turned off.
+    let at_start = GeneratorSet::Mode(saved.is_some_and(|s| s.awg));
+    let _ = ask_generator(
+        &mut fpga,
+        at_start,
+        &mut standby,
+        &mut running,
+        &mut state,
+        &mut led_run,
+        &mut led_stop,
+    )
+    .await;
+
+    let mut status = None;
+    let mut last: Option<Capture> = None;
+    // The capture that `samples` holds, if it is a good one.
+    let mut held: Option<Capture> = None;
+    let mut sequence = 0u32;
+    // `Remote::Force` set the bit of the trigger for one capture.
+    let mut force_once = false;
+    // Since when `Remote::Lease` keeps it.
+    let mut leased: Option<Instant> = None;
+    // How many of the commands that wait in `COMMANDS` came while the
+    // zero calibration or the auto set ran: of these the keys of the
+    // scope are dropped.
+    let mut stale = 0usize;
+    // What the screen was told, and when.
+    let mut state_sent = (State::Stopped, Instant::now());
+    // When the last capture came, or a command.
+    let mut heard = Instant::now();
+    let mut shown = Instant::now();
+    // The start of the live sweep whose screen was shown before its record was full.
+    let mut pictured: Option<Instant> = None;
+    let mut reported = Instant::now();
+    // The last capture `CAPTURED` told of.
+    let mut told = 0u32;
+    // Where the edge was in the captures since the last report: the
+    // earliest, the latest, and how many had none.
+    let mut edges = (i8::MAX, i8::MIN, 0u32);
+    loop {
+        // A wait, not a tick: a tick that is late already does not let
+        // the other tasks run, and with a capture to read in every pass,
+        // 10 ms of work at 125 MS/s with both channels on, every tick
+        // was late and the screen and the keys stood still (seen on a
+        // device).
+        //
+        // A command ends the wait: the remote control waits for the
+        // answer to each, and a frame takes four of them.
+        select(Timer::after(POLL), COMMANDS.ready_to_receive()).await;
+
+        while let Some(command) = COMMANDS.try_receive() {
+            heard = Instant::now();
+            if stale > 0 {
+                stale -= 1;
+                if command.scope_key() {
+                    continue;
+                }
+            }
+            // The keys of the scope are not for the multimeter nor for
+            // the generator. The test signal is in the settings list,
+            // which they have too.
+            let suspended = standby.meter || standby.awg;
+            if suspended
+                && !matches!(
+                    command,
+                    Command::Suspend(_)
+                        | Command::Hold(_)
+                        | Command::Remote(_)
+                        | Command::Reset
+                        | Command::TestSignal { .. }
+                        | Command::Generator(_)
+                )
+            {
+                continue;
+            }
+            // The arrows of a channel move the spectrum and not the
+            // channel, whose offset would take the signal out of the
+            // range of the ADC.
+            let command = match command {
+                Command::Vertical { up, .. } if fpga.settings.fft() => {
+                    Command::MoveSpectrum(Some(up))
+                }
+                Command::VerticalMiddle { .. } if fpga.settings.fft() => {
+                    Command::MoveSpectrum(None)
+                }
+                command => command,
+            };
+            match command {
+                Command::RunStop => {
+                    running = !running;
+                    state = if running {
+                        State::Waiting
+                    } else {
+                        State::Stopped
+                    };
+                    run(&mut fpga, &mut led_run, &mut led_stop, running).await;
+                }
+                // The LEDs are as in the stock firmware: the multimeter
+                // measures, so the one of the run is on.
+                Command::Suspend(true) if !standby.meter => {
+                    standby.meter = true;
+                    // The multimeter takes the place of the generator's
+                    // screen, for which the scope stands still already.
+                    if standby.awg {
+                        standby.awg = false;
+                        fpga.publish(false).await;
+                    } else {
+                        standby.resume = running;
+                        running = false;
+                        state = State::Stopped;
+                    }
+                    led_stop.set_low();
+                    led_run.set_high();
+                    println!("scope: stopped for the multimeter");
+                }
+                Command::Suspend(false) if standby.meter => {
+                    standby.meter = false;
+                    if standby.awg {
+                        // The screen of the generator was asked for
+                        // meanwhile.
+                        generator_leds(&fpga, &mut led_run, &mut led_stop);
+                    } else {
+                        if standby.resume && !running {
+                            running = true;
+                            state = State::Waiting;
+                        }
+                        run(&mut fpga, &mut led_run, &mut led_stop, running).await;
+                    }
+                }
+                Command::Suspend(_) => {}
+                Command::Hold(hold) => {
+                    if standby.meter {
+                        led_run.set_level(!hold);
+                        led_stop.set_level(hold);
+                    }
+                }
+                Command::Generator(set) => {
+                    // What a model without a generator does not have is
+                    // not on its keys.
+                    let _ = ask_generator(
+                        &mut fpga,
+                        set,
+                        &mut standby,
+                        &mut running,
+                        &mut state,
+                        &mut led_run,
+                        &mut led_stop,
+                    )
+                    .await;
+                }
+                Command::ZeroCalibration => {
+                    zero(&mut fpga, &mut samples, running).await;
+                    stale = COMMANDS.len();
+                    held = None;
+                    heard = Instant::now();
+                    state_sent.0 = State::Calibrating;
+                }
+                Command::AutoSet => {
+                    auto_set(
+                        &mut fpga,
+                        &mut samples,
+                        &mut led_run,
+                        &mut led_stop,
+                        &mut running,
+                    )
+                    .await;
+                    stale = COMMANDS.len();
+                    state = if running {
+                        State::Waiting
+                    } else {
+                        State::Stopped
+                    };
+                    held = None;
+                    heard = Instant::now();
+                    state_sent.0 = State::Searching;
+                }
+                Command::Remote(_) | Command::Reset => {
+                    // The row of the settings list is `Remote::Reset`
+                    // with nobody who waits for an answer, and the
+                    // generator with it.
+                    let (remote, answer) = match command {
+                        Command::Remote(remote) => (remote, true),
+                        _ => (Remote::Reset, false),
+                    };
+                    if !answer {
+                        let _ = ask_generator(
+                            &mut fpga,
+                            GeneratorSet::Reset,
+                            &mut standby,
+                            &mut running,
+                            &mut state,
+                            &mut led_run,
+                            &mut led_stop,
+                        )
+                        .await;
+                    }
+                    let old = fpga.settings;
+                    let mut new = old;
+                    // Whether it is to run after this, if that is asked.
+                    let mut run_to = None;
+                    let result = match remote {
+                        Remote::Generator(set) => {
+                            ask_generator(
+                                &mut fpga,
+                                set,
+                                &mut standby,
+                                &mut running,
+                                &mut state,
+                                &mut led_run,
+                                &mut led_stop,
+                            )
+                            .await
+                        }
+                        // Not while the multimeter or the generator is
+                        // on the screen.
+                        Remote::Run(true) | Remote::ZeroCalibration | Remote::AutoSet
+                            if suspended =>
+                        {
+                            Err(Refused::Conflict)
+                        }
+                        Remote::Run(on) => {
+                            run_to = Some(on);
+                            Ok(())
+                        }
+                        Remote::Reset => {
+                            new = Settings::START;
+                            // `*RST` left the multimeter and the
+                            // generator before; the row does not.
+                            run_to = (answer || !suspended).then_some(true);
+                            Ok(())
+                        }
+                        Remote::Display { channel, on } => {
+                            if !on && !new.channels[1 - channel].on {
+                                Err(Refused::Conflict)
+                            } else {
+                                new.channels[channel].on = on;
+                                new.keep_view();
+                                Ok(())
+                            }
+                        }
+                        Remote::Coupling { channel, coupling } => {
+                            new.channels[channel].coupling = coupling;
+                            Ok(())
+                        }
+                        Remote::Limit { channel, on } => {
+                            new.channels[channel].limit = on;
+                            Ok(())
+                        }
+                        Remote::RateLimit(on) => {
+                            new.rate_limit = on;
+                            Ok(())
+                        }
+                        Remote::Interleave(on) => {
+                            new.interleave = on;
+                            Ok(())
+                        }
+                        Remote::LogFrequency(on) => {
+                            new.log_frequency = on;
+                            Ok(())
+                        }
+                        Remote::FftWindow(window) => {
+                            new.fft_window = window;
+                            Ok(())
+                        }
+                        Remote::FftAverage(n) => {
+                            new.fft_average = n;
+                            Ok(())
+                        }
+                        Remote::FftReference(cdb) => {
+                            new.fft_reference =
+                                cdb.clamp(fft::REFERENCE_LOWEST, fft::REFERENCE_HIGHEST);
+                            Ok(())
+                        }
+                        Remote::FftScale(db) => {
+                            new.fft_scale = db;
+                            Ok(())
+                        }
+                        // One capture without a trigger: the bit is
+                        // taken back when it came.
+                        Remote::Force => {
+                            if !running {
+                                Err(Refused::Conflict)
+                            } else {
+                                force_once |= !new.trigger.force;
+                                new.trigger.force = true;
+                                Ok(())
+                            }
+                        }
+                        Remote::Scale { channel, scale } => {
+                            new.set_scale(channel, scale);
+                            Ok(())
+                        }
+                        Remote::Probe { channel, probe } => {
+                            new.channels[channel].probe = probe.min(PROBES.len() as u8 - 1);
+                            Ok(())
+                        }
+                        Remote::Vertical { channel, position } => {
+                            new.set_position(channel, position);
+                            Ok(())
+                        }
+                        Remote::Timebase(timebase) => {
+                            new.timebase = timebase.min(timebase::SLOWEST);
+                            new.keep_view();
+                            Ok(())
+                        }
+                        Remote::Position(position) => {
+                            new.position = position.clamp(-POSITION_LIMIT, POSITION_LIMIT);
+                            Ok(())
+                        }
+                        Remote::Roll(on) => {
+                            if on && new.timebase < timebase::SCAN_FROM {
+                                Err(Refused::Conflict)
+                            } else {
+                                if on {
+                                    new.view = View::Roll;
+                                } else if new.roll() {
+                                    new.view = View::Yt;
+                                }
+                                Ok(())
+                            }
+                        }
+                        Remote::Fft(on) => {
+                            if on {
+                                new.show_spectrum(crate::ui::keys_channel());
+                            } else if new.fft() {
+                                new.view = View::Yt;
+                            }
+                            Ok(())
+                        }
+                        Remote::Xy(on) => {
+                            if on {
+                                new.view = View::Xy;
+                                new.channels[0].on = true;
+                                new.channels[1].on = true;
+                            } else if new.xy() {
+                                new.view = View::Yt;
+                            }
+                            Ok(())
+                        }
+                        Remote::Sweep(sweep) => {
+                            new.trigger.sweep = sweep;
+                            Ok(())
+                        }
+                        Remote::Source(channel) => {
+                            if new.channels[channel].on {
+                                new.trigger.source = channel as u8;
+                                Ok(())
+                            } else {
+                                Err(Refused::Conflict)
+                            }
+                        }
+                        Remote::Slope(slope) => {
+                            new.trigger.slope = slope;
+                            Ok(())
+                        }
+                        Remote::Level(level) => {
+                            new.trigger.level = level.clamp(-LEVEL_LIMIT, LEVEL_LIMIT);
+                            Ok(())
+                        }
+                        Remote::Waveform { channel, raw } => {
+                            fpga.waveform(&samples, held.as_ref(), sequence, channel, raw)
+                        }
+                        Remote::Lease(on) => {
+                            leased = on.then(Instant::now);
+                            Ok(())
+                        }
+                        Remote::ZeroClear => {
+                            fpga.zero_trim = [[[0; SCALES]; 2]; 2];
+                            fpga.interleave_trim = [None; 2];
+                            crate::storage::save_zero(&fpga.zero());
+                            if running {
+                                fpga.write_offsets();
+                            }
+                            Ok(())
+                        }
+                        Remote::ZeroCalibration => {
+                            let ok = zero(&mut fpga, &mut samples, running).await;
+                            stale = COMMANDS.len();
+                            held = None;
+                            heard = Instant::now();
+                            state_sent.0 = State::Calibrating;
+                            if ok { Ok(()) } else { Err(Refused::Failed) }
+                        }
+                        Remote::AutoSet => {
+                            let ok = auto_set(
+                                &mut fpga,
+                                &mut samples,
+                                &mut led_run,
+                                &mut led_stop,
+                                &mut running,
+                            )
+                            .await;
+                            stale = COMMANDS.len();
+                            state = if running {
+                                State::Waiting
+                            } else {
+                                State::Stopped
+                            };
+                            // Set already, and told to the screen.
+                            new = fpga.settings;
+                            held = None;
+                            heard = Instant::now();
+                            state_sent.0 = State::Searching;
+                            if ok { Ok(()) } else { Err(Refused::NoSignal) }
+                        }
+                    };
+                    if result.is_ok() {
+                        match run_to {
+                            Some(false) if running => {
+                                running = false;
+                                state = State::Stopped;
+                                run(&mut fpga, &mut led_run, &mut led_stop, false).await;
+                            }
+                            // The run sets everything up.
+                            Some(true) if !running => {
+                                fpga.settings = new;
+                                running = true;
+                                state = State::Waiting;
+                                run(&mut fpga, &mut led_run, &mut led_stop, true).await;
+                            }
+                            _ => fpga.apply(new, running).await,
+                        }
+                        if new != old {
+                            println!(
+                                "scope: set by remote: CH1 {} {} {}, CH2 {} {} {}, {}/div, trigger on CH{}, {}, {}, level {}, position {}, {}",
+                                if new.channels[0].on { "on" } else { "off" },
+                                new.channels[0].scale_name(),
+                                new.channels[0].coupling.name(),
+                                if new.channels[1].on { "on" } else { "off" },
+                                new.channels[1].scale_name(),
+                                new.channels[1].coupling.name(),
+                                timebase::name(new.timebase),
+                                new.trigger_channel() + 1,
+                                new.trigger.slope.name(),
+                                new.trigger.sweep.name(),
+                                new.trigger.level,
+                                new.position,
+                                new.view.name()
+                            );
+                            EVENTS.send(Event::Settings(new)).await;
+                        }
+                        // The capture that is here is shown anew, as
+                        // after the keys that move the trigger.
+                        let shown_as = |s: &Settings| {
+                            (
+                                s.log_frequency,
+                                s.fft_window,
+                                s.fft_average,
+                                s.fft_reference,
+                                s.fft_scale,
+                                s.channels.map(|c| c.probe),
+                            )
+                        };
+                        if shown_as(&new) != shown_as(&old)
+                            && let Some(capture) = held.as_mut()
+                        {
+                            capture.show_as(&new);
+                        }
+                        if (new.position != old.position
+                            || new.view != old.view
+                            || shown_as(&new) != shown_as(&old))
+                            && let Some(capture) = held
+                        {
+                            to_trace(
+                                &mut samples,
+                                &capture,
+                                [0, 1].map(|ch| fpga.correction(&capture.settings, ch)),
+                                new.position,
+                                new.view,
+                                &mut average,
+                                Shown::Again(sequence),
+                            );
+                            EVENTS.send(Event::Capture).await;
+                        }
+                    }
+                    STATUS.lock(|s| {
+                        s.set(Status {
+                            settings: fpga.settings,
+                            running,
+                            state,
+                            serial,
+                            interleave: fpga.interleave_trim,
+                            sequence,
+                            held: held.is_some(),
+                        })
+                    });
+                    if answer {
+                        ANSWER.signal(result);
+                    } else {
+                        EVENTS.send(Event::Reset).await;
+                    }
+                }
+                Command::Scale { channel, coarser } => {
+                    let old = fpga.settings.channels[channel].scale;
+                    let new = if coarser {
+                        (old + 1).min(SCALES as u8 - 1)
+                    } else {
+                        old.saturating_sub(1)
+                    };
+                    if new == old {
+                        continue;
+                    }
+                    fpga.settings.set_scale(channel, new);
+                    // While stopped nothing is written: the run sets
+                    // everything up anew.
+                    if running {
+                        fpga.set_input(channel).await;
+                        fpga.start();
+                    }
+                    println!(
+                        "scope: CH{} {}/div, offset {}, gain {}/1024",
+                        channel + 1,
+                        fpga.settings.channels[channel].scale_name(),
+                        fpga.offset(channel),
+                        fpga.gain(&fpga.settings, channel)
+                    );
+                    EVENTS.send(Event::Settings(fpga.settings)).await;
+                }
+                Command::Coupling { channel } => {
+                    let input = &mut fpga.settings.channels[channel];
+                    input.coupling = input.coupling.next();
+                    let (stage, _) = input.stage();
+                    println!(
+                        "scope: CH{} {}, input stage {:02x}",
+                        channel + 1,
+                        input.coupling.name(),
+                        stage
+                    );
+                    if running {
+                        fpga.set_input(channel).await;
+                        fpga.start();
+                    }
+                    EVENTS.send(Event::Settings(fpga.settings)).await;
+                }
+                Command::RateLimit { slower, round } => {
+                    let last = RateLimit::ALL.len() as u8 - 1;
+                    let now = fpga.settings.rate_limit.index();
+                    let next = match (slower, round) {
+                        (true, true) if now == last => 0,
+                        (true, _) => (now + 1).min(last),
+                        (false, true) if now == 0 => last,
+                        (false, _) => now.saturating_sub(1),
+                    };
+                    fpga.settings.rate_limit =
+                        RateLimit::from_index(next).unwrap_or(RateLimit::Grade100);
+                    println!(
+                        "scope: max sample rate {}, now {}, clock divider {}, sample divider {}, mode register {:02x}",
+                        fpga.settings.rate_limit.name(),
+                        timebase::rate(fpga.settings.sample_period()),
+                        fpga.settings.clock().0,
+                        fpga.settings.clock().1,
+                        fpga.settings.mode_register()
+                    );
+                    if running {
+                        fpga.set_timebase().await;
+                        fpga.start();
+                    }
+                    EVENTS.send(Event::Settings(fpga.settings)).await;
+                }
+                Command::Interleave => {
+                    fpga.settings.interleave = !fpga.settings.interleave;
+                    println!(
+                        "scope: interleaved sampling {}, now {}, mode register {:02x}",
+                        fpga.settings.interleave,
+                        timebase::rate(fpga.settings.sample_period()),
+                        fpga.settings.mode_register()
+                    );
+                    if running {
+                        fpga.set_timebase().await;
+                        fpga.start();
+                    }
+                    EVENTS.send(Event::Settings(fpga.settings)).await;
+                }
+                Command::Limit { channel } => {
+                    let input = &mut fpga.settings.channels[channel];
+                    input.limit = !input.limit;
+                    let (stage, _) = input.stage();
+                    println!(
+                        "scope: CH{} bandwidth limit {}, input stage {:02x}",
+                        channel + 1,
+                        input.limit,
+                        stage
+                    );
+                    if running {
+                        fpga.set_input(channel).await;
+                        fpga.start();
+                    }
+                    EVENTS.send(Event::Settings(fpga.settings)).await;
+                }
+                // Nothing is written: the scope goes on as it is.
+                Command::Probe { channel } => {
+                    let input = &mut fpga.settings.channels[channel];
+                    input.probe = (input.probe + 1) % PROBES.len() as u8;
+                    println!("scope: CH{} probe {}X", channel + 1, input.probe());
+                    EVENTS.send(Event::Settings(fpga.settings)).await;
+                    if let Some(capture) = held.as_mut() {
+                        capture.show_as(&fpga.settings);
+                    }
+                    // The levels of the spectrum are others; the traces
+                    // are not, and `ui` measures with the probe as it is
+                    // now.
+                    if fpga.settings.fft()
+                        && let Some(capture) = held
+                    {
+                        to_trace(
+                            &mut samples,
+                            &capture,
+                            [0, 1].map(|ch| fpga.correction(&capture.settings, ch)),
+                            fpga.settings.position,
+                            fpga.settings.view,
+                            &mut average,
+                            Shown::Again(sequence),
+                        );
+                        EVENTS.send(Event::Capture).await;
+                    }
+                }
+                Command::Vertical { channel, .. } | Command::VerticalMiddle { channel } => {
+                    let old = fpga.settings.channels[channel].position;
+                    let new = match command {
+                        Command::Vertical { up: true, .. } => old + VERTICAL_STEP,
+                        Command::Vertical { up: false, .. } => old - VERTICAL_STEP,
+                        _ => 0,
+                    }
+                    .clamp(-VERTICAL_LIMIT, VERTICAL_LIMIT);
+                    if new == old {
+                        continue;
+                    }
+                    fpga.settings.set_position(channel, new);
+                    if running {
+                        fpga.set_position();
+                        fpga.start();
+                    }
+                    println!(
+                        "scope: CH{} {} counts above the middle, offset {}",
+                        channel + 1,
+                        new,
+                        fpga.offset(channel)
+                    );
+                    EVENTS.send(Event::Settings(fpga.settings)).await;
+                }
+                Command::Enable { channel } => {
+                    let on = !fpga.settings.channels[channel].on;
+                    if !on && !fpga.settings.channels[1 - channel].on {
+                        println!("scope: CH{} stays on, the other is off", channel + 1);
+                        continue;
+                    }
+                    fpga.settings.channels[channel].on = on;
+                    fpga.settings.keep_view();
+                    println!(
+                        "scope: CH{} {}, mode register {:02x}, trigger on CH{}, offsets {} {}",
+                        channel + 1,
+                        if on { "on" } else { "off" },
+                        fpga.settings.mode_register(),
+                        fpga.settings.trigger_channel() + 1,
+                        fpga.offset(0),
+                        fpga.offset(1)
+                    );
+                    // All of it: the offsets and gains of both channels
+                    // are others with two channels on.
+                    if running {
+                        fpga.set_up().await;
+                        fpga.start();
+                    }
+                    EVENTS.send(Event::Settings(fpga.settings)).await;
+                }
+                Command::Timebase { slower } => {
+                    let old = fpga.settings.timebase;
+                    let new = if slower {
+                        (old + 1).min(timebase::SLOWEST)
+                    } else {
+                        old.saturating_sub(1)
+                    };
+                    if new == old {
+                        continue;
+                    }
+                    fpga.settings.timebase = new;
+                    fpga.settings.keep_view();
+                    println!(
+                        "scope: {}/div, {}, clock divider {}, sample divider {}, mode register {:02x}, pre {}",
+                        timebase::name(new),
+                        timebase::rate(fpga.settings.sample_period()),
+                        fpga.settings.clock().0,
+                        fpga.settings.clock().1,
+                        fpga.settings.mode_register(),
+                        fpga.settings.pre_post().0
+                    );
+                    if running {
+                        fpga.set_timebase().await;
+                        fpga.start();
+                    }
+                    EVENTS.send(Event::Settings(fpga.settings)).await;
+                }
+                // The output has the generator's signal, if there is one.
+                Command::TestSignal { .. } if fpga.present() => {}
+                // The generator is not part of an acquisition: it is set
+                // while stopped too, and nothing is started anew.
+                Command::TestSignal { higher, round } => {
+                    let now = fpga.generator.frequency;
+                    let found = if higher {
+                        TEST_FREQUENCIES.into_iter().find(|&hz| hz > now)
+                    } else {
+                        TEST_FREQUENCIES.into_iter().rev().find(|&hz| hz < now)
+                    };
+                    let next = match (found, round, higher) {
+                        (Some(hz), _, _) => hz,
+                        (None, true, true) => TEST_FREQUENCIES[0],
+                        (None, true, false) => TEST_FREQUENCIES[TEST_FREQUENCIES.len() - 1],
+                        (None, false, _) => continue,
+                    };
+                    let set = GeneratorSet::Value(Parameter::Frequency, next as i32);
+                    let _ = ask_generator(
+                        &mut fpga,
+                        set,
+                        &mut standby,
+                        &mut running,
+                        &mut state,
+                        &mut led_run,
+                        &mut led_stop,
+                    )
+                    .await;
+                }
+                Command::Position { .. } | Command::PositionMiddle => {
+                    let old = fpga.settings.position;
+                    let new = match command {
+                        Command::Position { right: true } => old + POSITION_STEP,
+                        Command::Position { right: false } => old - POSITION_STEP,
+                        _ => 0,
+                    }
+                    .clamp(-POSITION_LIMIT, POSITION_LIMIT);
+                    if new == old {
+                        continue;
+                    }
+                    let pre = fpga.settings.pre();
+                    fpga.settings.position = new;
+                    println!(
+                        "scope: trigger {} columns right of the middle, pre {}",
+                        new,
+                        fpga.settings.pre()
+                    );
+                    EVENTS.send(Event::Settings(fpga.settings)).await;
+                    // At the slow time bases the samples before the
+                    // trigger go by the position: a new acquisition.
+                    if running && !fpga.settings.roll() && fpga.settings.pre() != pre {
+                        fpga.write_pre_post();
+                        fpga.start();
+                    }
+                    // Otherwise nothing for the FPGA. The capture that
+                    // is here is shown anew, which works while stopped
+                    // too.
+                    if let Some(capture) = held {
+                        to_trace(
+                            &mut samples,
+                            &capture,
+                            [0, 1].map(|ch| fpga.correction(&capture.settings, ch)),
+                            new,
+                            fpga.settings.view,
+                            &mut average,
+                            Shown::Again(sequence),
+                        );
+                        EVENTS.send(Event::Capture).await;
+                    }
+                }
+                Command::Mode
+                | Command::FrequencyScale
+                | Command::FftWindow
+                | Command::FftAverage
+                | Command::FftScale
+                | Command::FftSource
+                | Command::MoveSpectrum(_) => {
+                    let old = fpga.settings;
+                    let mut new = old;
+                    match command {
+                        Command::FrequencyScale => new.log_frequency = !old.log_frequency,
+                        Command::FftWindow => new.fft_window = old.fft_window.next(),
+                        Command::FftAverage => new.fft_average = next_average(old.fft_average),
+                        Command::FftScale => new.fft_scale = next_scale(old.fft_scale),
+                        Command::FftSource if old.fft() => {
+                            let ch = old.spectrum_channel();
+                            new.channels[ch].on = false;
+                            new.channels[1 - ch].on = true;
+                        }
+                        Command::FftSource => continue,
+                        Command::MoveSpectrum(up) => new.move_spectrum(up),
+                        _ => new.view = old.view.next(old.timebase >= timebase::SCAN_FROM),
+                    }
+                    if new == old {
+                        continue;
+                    }
+                    if new.xy() {
+                        new.channels[0].on = true;
+                        new.channels[1].on = true;
+                    }
+                    if new.fft() && old.view != View::Fft {
+                        new.show_spectrum(crate::ui::keys_channel());
+                    }
+                    if new.fft() {
+                        println!(
+                            "scope: FFT of CH{}, {}, {}, average of {}{}, top {} cdBV, {} dB/div",
+                            new.spectrum_channel() + 1,
+                            if new.log_frequency { "log" } else { "linear" },
+                            new.fft_window.name(),
+                            new.fft_average,
+                            if new.fft_average == fft::MAX_HOLD {
+                                " (max hold)"
+                            } else {
+                                ""
+                            },
+                            new.fft_reference,
+                            new.fft_scale
+                        );
+                    } else {
+                        println!("scope: {}", new.view.name());
+                    }
+                    // The other channel on, or the roll, where the
+                    // trigger may have been moved, which writes nothing.
+                    fpga.apply(new, running).await;
+                    EVENTS.send(Event::Settings(new)).await;
+                    // Nothing for the FPGA otherwise: the capture that
+                    // is here is shown anew, also while stopped.
+                    if let Some(capture) = held.as_mut() {
+                        capture.show_as(&new);
+                    }
+                    if let Some(capture) = held {
+                        to_trace(
+                            &mut samples,
+                            &capture,
+                            [0, 1].map(|ch| fpga.correction(&capture.settings, ch)),
+                            new.position,
+                            new.view,
+                            &mut average,
+                            Shown::Again(sequence),
+                        );
+                        EVENTS.send(Event::Capture).await;
+                    }
+                }
+                Command::Trigger(change) => {
+                    let channel = fpga.settings.trigger_channel();
+                    let correction = fpga.correction(&fpga.settings, channel);
+                    let other_on = fpga.settings.channels[1 - channel].on;
+                    let trigger = &mut fpga.settings.trigger;
+                    match change {
+                        TriggerChange::Source if other_on => trigger.source = 1 - channel as u8,
+                        TriggerChange::Source => {
+                            println!(
+                                "scope: trigger stays on CH{}, the other is off",
+                                channel + 1
+                            );
+                            continue;
+                        }
+                        TriggerChange::Slope => trigger.slope = trigger.slope.next(),
+                        TriggerChange::Sweep => trigger.sweep = trigger.sweep.next(),
+                        TriggerChange::Level { up } => {
+                            let step = if up { LEVEL_STEP } else { -LEVEL_STEP };
+                            trigger.level = (trigger.level + step).clamp(-LEVEL_LIMIT, LEVEL_LIMIT);
+                        }
+                        TriggerChange::Middle => {
+                            let Some(stats) = last.and_then(|l| l.channels[channel]) else {
+                                continue;
+                            };
+                            let middle = ((u16::from(stats.min) + u16::from(stats.max)) / 2) as u8;
+                            let level =
+                                i32::from(corrected(i32::from(middle), correction)) - MIDDLE;
+                            trigger.level =
+                                level.clamp(i32::from(-LEVEL_LIMIT), i32::from(LEVEL_LIMIT)) as i8;
+                        }
+                        TriggerChange::Force => trigger.force = !trigger.force,
+                    }
+                    let trigger = fpga.settings.trigger;
+                    println!(
+                        "scope: trigger on CH{}, {}, {}, level {} = {} mV = {} counts, register 02 {:02x}",
+                        fpga.settings.trigger_channel() + 1,
+                        trigger.slope.name(),
+                        trigger.sweep.name(),
+                        trigger.level,
+                        fpga.settings.trigger_level_mv(),
+                        fpga.trigger_level(&fpga.settings),
+                        fpga.control()
+                    );
+                    if running {
+                        fpga.set_trigger();
+                        fpga.start();
+                    }
+                    EVENTS.send(Event::Settings(fpga.settings)).await;
+                }
+            }
+        }
+
+        // The scope runs without the spectrum: the max hold is not to
+        // have the peaks of before when the spectrum is there again.
+        // Not while stopped: the average stays for a look at the trace.
+        if running && !fpga.settings.fft() {
+            average.bins.clear();
+        }
+
+        let slow = fpga.started.timebase >= timebase::SCAN_FROM;
+        // The screen is off, see `ui::remote`: every capture is read as soon
+        // as it is complete, for the client, and nothing is made of it here.
+        let remote = crate::ui::remote();
+        // A capture cannot be complete before its samples were taken.
+        // Seen on a device: 25 ms after a start of a normal sweep at
+        // 100 ms/div the status still said so, the capture of before was
+        // read again, and the next start was heard.
+        //
+        // Nor before a start that may not have been heard is written
+        // again: until then the status may be that of the capture
+        // before. Seen on a device: a single sweep at 200 us/div, where
+        // a capture takes 6 ms, started while the scope was stopped,
+        // gave the samples of the capture before with the new time
+        // base.
+        let early = fpga.unsure || fpga.began.elapsed() < fpga.started.capture_time() * 9 / 10;
+        if running && fpga.unsure && fpga.began.elapsed() >= START_HEARD {
+            fpga.start();
+        }
+        if leased.is_some_and(|since| since.elapsed() < LEASE) {
+            // What is held is being sent: a capture that is complete
+            // waits in the FPGA.
+        } else if running && fpga.started.roll() {
+            if shown.elapsed() >= SCAN_PERIOD {
+                shown = Instant::now();
+                status = fpga.status();
+                let read = fpga.rolling(&mut samples).await;
+                if let Some(read) = read {
+                    // `samples` are not those of the capture held before.
+                    held = read;
+                }
+                if let Some(capture) = read.flatten() {
+                    sequence = sequence.wrapping_add(1);
+                    last = Some(capture);
+                    heard = Instant::now();
+                    state = State::Roll;
+                    if !remote {
+                        to_trace(
+                            &mut samples,
+                            &capture,
+                            [0, 1].map(|ch| fpga.correction(&capture.settings, ch)),
+                            fpga.settings.position,
+                            fpga.settings.view,
+                            &mut average,
+                            Shown::Partial(fpga.began, sequence),
+                        );
+                        let _ = EVENTS.try_send(Event::Capture);
+                    }
+                }
+            }
+        } else if running {
+            status = fpga.status();
+            let complete = status.is_some_and(|s| s & STATUS_COMPLETE != 0);
+            let triggered = status.is_some_and(|s| s & STATUS_TRIGGERED != 0);
+            if complete && early {
+                if fpga.began.elapsed() >= START_HEARD {
+                    println!(
+                        "scope: status {:02x?} {} ms after the start, started again",
+                        status,
+                        fpga.began.elapsed().as_millis()
+                    );
+                    fpga.start();
+                }
+            } else if let Some(post) = complete.then(|| fpga.wrong_post()).flatten() {
+                println!(
+                    "scope: {} samples after the trigger, not {}: written again",
+                    post,
+                    DEPTH - fpga.started.pre()
+                );
+                fpga.counters.dropped += 1;
+                fpga.write_pre_post();
+                fpga.start();
+            } else if complete
+                && fpga.started.trigger.sweep != Sweep::Single
+                && !remote
+                && shown.elapsed() < SCREEN_PERIOD
+            {
+                // Too soon for the screen: see `SCREEN_PERIOD`.
+                let left = SCREEN_PERIOD.checked_sub(shown.elapsed());
+                if left.is_some_and(|left| left > fpga.started.capture_time() + POLL * 2) {
+                    fpga.counters.skipped += 1;
+                    fpga.start();
+                }
+                heard = Instant::now();
+                state = if triggered {
+                    State::Triggered
+                } else {
+                    State::Auto
+                };
+            } else if complete {
+                // Before the next start.
+                let began = fpga.began;
+                let capture = fpga.capture(&mut samples).await;
+                held = capture;
+                sequence = sequence.wrapping_add(u32::from(capture.is_some()));
+                // The one capture `Remote::Force` asked for. The start
+                // that follows, or the next run, has the trigger again.
+                if force_once && capture.is_some_and(|c| c.settings.trigger.force) {
+                    force_once = false;
+                    fpga.settings.trigger.force = false;
+                    fpga.set_trigger();
+                    let _ = EVENTS.try_send(Event::Settings(fpga.settings));
+                }
+                // A single sweep ends with its capture, if that is good.
+                let done = capture.is_some_and(|c| c.settings.trigger.sweep == Sweep::Single);
+                if done {
+                    running = false;
+                    led_run.set_low();
+                    led_stop.set_high();
+                    println!("scope: stopped after a single sweep");
+                } else {
+                    // Not the whole restart of the stock firmware: no
+                    // relay pulses, as when it runs on its own screen.
+                    if let Some(capture) = &capture {
+                        fpga.adapt_trigger(capture);
+                    }
+                    fpga.start();
+                }
+                if let Some(capture) = capture {
+                    last = Some(capture);
+                    heard = Instant::now();
+                    state = if done {
+                        State::Stopped
+                    } else if triggered {
+                        State::Triggered
+                    } else {
+                        State::Auto
+                    };
+                    match capture.edge {
+                        Some(e) => edges = (edges.0.min(e), edges.1.max(e), edges.2),
+                        None => edges.2 += 1,
+                    }
+                    if !remote && (done || shown.elapsed() >= SCREEN_PERIOD) {
+                        shown = Instant::now();
+                        to_trace(
+                            &mut samples,
+                            &capture,
+                            [0, 1].map(|ch| fpga.correction(&capture.settings, ch)),
+                            fpga.settings.position,
+                            fpga.settings.view,
+                            &mut average,
+                            Shown::New(began, sequence),
+                        );
+                        if done {
+                            EVENTS.send(Event::Capture).await;
+                        } else {
+                            // The screen can do without one if it is busy.
+                            let _ = EVENTS.try_send(Event::Capture);
+                        }
+                    }
+                }
+            } else {
+                // The scan: what there is of a slow acquisition, once it
+                // was triggered. Of a live sweep the screen, once, as soon
+                // as it is full.
+                let state_now = status.map_or(0, |s| s >> 2 & 7);
+                let live = pictured != Some(fpga.began) && fpga.started.live();
+                let scan = slow && shown.elapsed() >= SCAN_PERIOD;
+                if (scan || live) && state_now >= STATE_TRIGGERED {
+                    let after = if live {
+                        (COLUMNS * SLOW_SAMPLES_PER_COLUMN as usize + 2 * EDGE_WINDOW)
+                            .saturating_sub(fpga.started.pre())
+                            .max(EDGE_WINDOW)
+                    } else {
+                        EDGE_WINDOW
+                    };
+                    let read = fpga.partial(&mut samples, after).await;
+                    if scan || read.is_some() {
+                        shown = Instant::now();
+                    }
+                    if let Some(read) = read {
+                        pictured = Some(fpga.began);
+                        // As in the roll above.
+                        held = read;
+                    }
+                    if let Some(capture) = read.flatten() {
+                        sequence = sequence.wrapping_add(1);
+                        last = Some(capture);
+                        heard = Instant::now();
+                        state = if triggered {
+                            State::Triggered
+                        } else {
+                            State::Auto
+                        };
+                        if !remote
+                            && to_trace(
+                                &mut samples,
+                                &capture,
+                                [0, 1].map(|ch| fpga.correction(&capture.settings, ch)),
+                                fpga.settings.position,
+                                fpga.settings.view,
+                                &mut average,
+                                Shown::Partial(fpga.began, sequence),
+                            )
+                        {
+                            let _ = EVENTS.try_send(Event::Capture);
+                        }
+                    }
+                }
+                if heard.elapsed() >= fpga.started.capture_time() + PATIENCE {
+                    state = State::Waiting;
+                }
+            }
+        }
+        STATUS.lock(|s| {
+            s.set(Status {
+                settings: fpga.settings,
+                running,
+                state,
+                serial,
+                interleave: fpga.interleave_trim,
+                sequence,
+                held: held.is_some(),
+            })
+        });
+        if held.is_some() && sequence != told {
+            told = sequence;
+            CAPTURED.signal(());
+        }
+
+        // Not more often than captures: with a signal that triggers now
+        // and then the state changes with every one.
+        if state != state_sent.0
+            && (state == State::Stopped || state_sent.1.elapsed() >= SCREEN_PERIOD)
+            && EVENTS.try_send(Event::State(state)).is_ok()
+        {
+            state_sent = (state, Instant::now());
+        }
+
+        if reported.elapsed() >= Duration::from_secs(1) {
+            reported = Instant::now();
+            let c = fpga.counters;
+            // Only while it runs: stopped, it is the same line again.
+            if running {
+                match (status, last) {
+                    (Some(s), Some(l)) => {
+                        print!(
+                            "scope: status {:02x}, {} captures, {} dropped, {} skipped, {} starts unheard,",
+                            s, c.captures, c.dropped, c.skipped, c.unheard
+                        );
+                        for (ch, stats) in l.channels.iter().enumerate() {
+                            if let Some(stats) = stats {
+                                print!(
+                                    " CH{} {}..{} mean {},",
+                                    ch + 1,
+                                    stats.min,
+                                    stats.max,
+                                    stats.mean
+                                );
+                            }
+                        }
+                        if let Some(p) = l.period {
+                            print!(
+                                " period {}.{} samples, {} ns,",
+                                p / 10,
+                                p % 10,
+                                u64::from(p) * l.settings.sample_period() / 10_000
+                            );
+                        }
+                        if let Some(first) = l.first_edge {
+                            print!(" first edge {},", first);
+                        }
+                        if l.settings.fft() {
+                            print!(
+                                " spectrum {} us, FFT {} us,",
+                                SPECTRUM_US.load(Ordering::Relaxed),
+                                FFT_US.load(Ordering::Relaxed)
+                            );
+                        }
+                        if let Some(halves) = l.halves {
+                            print!(" even less odd");
+                            for (level, difference) in halves.iter().flatten() {
+                                print!(" {}/10 at {},", difference, level);
+                            }
+                            print!(
+                                " calibration {:?},",
+                                fpga.interleave(&l.settings, l.settings.trigger_channel())
+                            );
+                        }
+                        println!(
+                            " edge {}..{} ({} without); {} transfers, {} unanswered, {} failed",
+                            edges.0, edges.1, edges.2, c.transfers, c.unanswered, c.failed
+                        );
+                    }
+                    _ => println!(
+                        "scope: status {:02x?}, no capture; {} transfers, {} unanswered, {} failed",
+                        status, c.transfers, c.unanswered, c.failed
+                    ),
+                }
+            }
+            edges = (i8::MAX, i8::MIN, 0);
+            COUNTERS.lock(|n| n.set(c));
+            let _ = EVENTS.try_send(Event::FpgaStatus {
+                status,
+                counters: c,
+            });
+        }
+    }
+}

@@ -1,0 +1,2 @@
+# https://github.com/bve/OpenOSC, commit 4b2ed0dc99e9daad8b848224c95fdb1194321a85
+https://github.com/bve/OpenOSC/archive/4b2ed0dc99e9daad8b848224c95fdb1194321a85.tar.gz

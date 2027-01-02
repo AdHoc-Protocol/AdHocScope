@@ -1,0 +1,18 @@
+# A script of the shell keeps LF and its Windows twin CRLF, whatever the settings of the machine that checks them out.
+*.sh text eol=lf
+*.cmd text eol=crlf
+# the launchers of the access for AI models have no extension
+**/ai/bp text eol=lf
+**/ai/tc3 text eol=lf
+**/ai/c23t text eol=lf
+**/ai/c53t text eol=lf
+**/ai/g474 text eol=lf
+**/ai/dso150 text eol=lf
+**/ai/dso510 text eol=lf
+**/ai/f1013d text eol=lf
+**/ai/hantek text eol=lf
+**/ai/zt703s text eol=lf
+**/ai/dso5012 text eol=lf
+
+# the scripts of the firmware builds run on Linux
+.github/release/*.sh text eol=lf

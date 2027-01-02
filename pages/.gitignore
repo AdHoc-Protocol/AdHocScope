@@ -1,0 +1,4 @@
+# the built site holds compiled generated code: it is never committed here
+/site/
+node_modules/
+package-lock.json

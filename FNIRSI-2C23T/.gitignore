@@ -1,0 +1,14 @@
+# FPGA configuration images of the instrument, taken from upstream by get-fpga, and what it packs of them
+/firmware/src/fpga_bitstream.c
+/firmware/src/fpga_bitstream_hw4.c
+/firmware/src/fpga_packed_old.c
+/firmware/src/fpga_packed_hw4.c
+
+# Builds
+build/
+dist/
+node_modules/
+
+# Keys of the gateway's clients and what the gateway writes
+*.keys
+pages.bin

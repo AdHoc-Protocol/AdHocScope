@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The C# client of the component tester firmware of the STM32G474 board: a library for scripts and the command line
+       g474-tester. The generated code comes from get-sdk. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>g474-tester</AssemblyName>
+    <RootNamespace>G474</RootNamespace>
+    <AdHocCode Condition="'$(AdHocCode)' == ''">$(MSBuildThisFileDirectory)../../protocol/G474Tester/InCS/Console/</AdHocCode>
+  </PropertyGroup>
+  <Import Project="../../../../common/csharp/AdHocScope.props" />
+</Project>

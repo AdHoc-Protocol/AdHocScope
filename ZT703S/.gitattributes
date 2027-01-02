@@ -1,0 +1,3 @@
+# the script of the AI tool runs under sh, its Windows twin under cmd
+ai/zt703s text eol=lf
+ai/zt703s.cmd text eol=crlf

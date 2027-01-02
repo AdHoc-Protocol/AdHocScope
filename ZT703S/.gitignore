@@ -1,0 +1,12 @@
+# the generated code: get it with get-sdk
+sdk/typescript/
+sdk/csharp/protocol/
+firmware/src/adhoc/protocol/
+protocol/AdHocZT703S/
+protocol/AdHocZT703S_*/
+protocol/AdHocZT703S.deployed.txt
+
+# the builds
+node_modules/
+dist/
+/work/

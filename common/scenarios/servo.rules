@@ -1,0 +1,3 @@
+width: pulse ch1 high 1ms..2ms
+beat: period ch1 20ms+-1%
+level: max ch1 >=3

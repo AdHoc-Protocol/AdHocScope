@@ -1,0 +1,17 @@
+# The generated code is not kept here: get-sdk brings it
+/protocol/AdHocG474/
+/protocol/AdHocG474.deployed.txt
+/protocol/AdHocG474_*/
+/sdk/c/protocol/
+/sdk/typescript/protocol/
+/sdk/csharp/protocol/
+/tester/protocol/G474Tester/
+/tester/protocol/G474Tester.deployed.txt
+
+# Builds
+build/
+dist/
+node_modules/
+package-lock.json
+*.keys
+*.exe

@@ -1,0 +1,12 @@
+VERSION ""
+BU_: ECU
+BO_ 37 STEERING: 8 ECU
+ SG_ STEER_ANGLE : 0|16@1- (0.1,0) [-800|800] "deg" ECU
+ SG_ TEMP : 16|8@1+ (1,-40) [-40|215] "degC" ECU
+ SG_ PRESSURE : 31|16@0+ (0.001,0) [0|65] "bar" ECU
+ SG_ GEAR : 40|4@1+ (1,0) [0|15] "" ECU
+BO_ 48 MUXED: 4 ECU
+ SG_ PAGE M : 0|8@1+ (1,0) [0|1] "" ECU
+ SG_ A m0 : 8|8@1+ (1,0) [0|255] "A" ECU
+ SG_ B m1 : 8|8@1+ (1,0) [0|255] "B" ECU
+VAL_ 37 GEAR 1 "Reverse" 3 "Drive" ;

@@ -1,0 +1,19 @@
+# The generated code is not kept here: get-sdk brings it. Our code inside it is in protocol/regions.
+/sdk/typescript/protocol/
+/sdk/csharp/protocol/
+/firmware/scope/protocol/
+
+# What a generation leaves beside the description
+/protocol/AdHoc1013D/
+/protocol/AdHoc1013D_*/
+/protocol/AdHoc1013D.deployed.txt
+/protocol/AdHoc1013D.*.md
+
+# Builds
+build/
+dist/
+node_modules/
+
+# Keys of the gateway's clients and what the gateway writes
+*.keys
+pages.bin
